@@ -9,7 +9,7 @@
       "externals": 0,
       "files": [
         {
-          "hash": "7fdeb53a646c5736d19f684d080e2760ec8f04171e68df95bbb9c34e35be9d0d",
+          "hash": "63d39e7d50883cd3db52fa00a9f49f5f69b83fc31a41077796bd34a99daa9780",
           "path": ".github/workflows/ci.yml"
         },
         {
@@ -139,11 +139,11 @@
           "path": "codecov.yml"
         },
         {
-          "hash": "8a4b95db7bb267ccab769ad9f5690bb585dd6614de0487a0cbdb27bff2d3ec9a",
+          "hash": "46940db0377ea5ed7516740565b17b5e4ec3d65d8eba7f87c05d0c8f11129ede",
           "path": "package-lock.json"
         },
         {
-          "hash": "795d506f0e03407d02400163be8e5b465a1f0e0a4d6df57e31f4104439a29b08",
+          "hash": "d81ec7264b188e53465d686706ae438a3d0255989cc8e7f3bd8b1b84b9ce3047",
           "path": "package.json"
         },
         {
@@ -887,8 +887,8 @@
             {
               "ranges": [
                 {
-                  "from": "18",
-                  "range": ">=18.0.0 <19.0.0-0"
+                  "from": "20",
+                  "range": ">=20.0.0 <21.0.0-0"
                 },
                 {
                   "from": "22",
@@ -1212,7 +1212,7 @@
   ],
   "engine": "1.28.0",
   "generatedFrom": {
-    "commit": "d0173b88807aee8e76fec2627eb75770b89e4acd",
+    "commit": "82bd2a986dc04d1fcd267d24c21678641a8d45b6",
     "tracked": 57
   },
   "landings": [
@@ -1440,8 +1440,8 @@
       "manifest": "package.json",
       "name": "@vitest/coverage-v8",
       "purl": "pkg:npm/%40vitest/coverage-v8",
-      "range": "3.2.4",
-      "version": "3.2.4",
+      "range": "^4.1.12",
+      "version": "4.1.12",
       "versionFrom": "package-lock.json"
     },
     {
@@ -1460,8 +1460,8 @@
       "manifest": "package.json",
       "name": "vitest",
       "purl": "pkg:npm/vitest",
-      "range": "^3.0.0",
-      "version": "3.2.4",
+      "range": "^4.1.12",
+      "version": "4.1.12",
       "versionFrom": "package-lock.json"
     },
     {

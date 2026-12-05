@@ -23,20 +23,20 @@
       "assigned": 0,
       "changed": 3,
       "moved": 0,
-      "parts": 3,
+      "parts": 2,
       "removed": 0,
       "unassigned": 0
     },
     "items": [
       {
         "kind": "counts",
-        "sentence": "Nothing structural changed since 2026-11-11; 3 files changed content.",
+        "sentence": "Nothing structural changed since 2026-12-05; 3 files changed content.",
         "subjects": []
       }
     ],
     "since": {
-      "commit": "d03c40c83393eefbbf6c50cd0401957fb190a698",
-      "generatedAt": "2026-11-11T22:20:15.132Z"
+      "commit": "d0173b88807aee8e76fec2627eb75770b89e4acd",
+      "generatedAt": "2026-12-05T18:16:57.892Z"
     },
     "unchanged": true
   },
@@ -45,7 +45,7 @@
     "Window: 180 days; a pair counts from 3 shared commits, since the window holds fewer than 30 qualifying commits."
   ],
   "changesTogetherWithTests": 0,
-  "commit": "d0173b88807aee8e76fec2627eb75770b89e4acd",
+  "commit": "82bd2a986dc04d1fcd267d24c21678641a8d45b6",
   "defaultBranch": "main",
   "derived": "6 parts, mostly TypeScript (17 files), CSS (2), Astro (1) and JavaScript (1). Work enters through 3 doors; the busiest is CI, which reaches 2 parts. It deploys a site to GitHub Pages.",
   "doors": [
@@ -152,7 +152,7 @@
   "edges": [],
   "engine": "1.28.0",
   "generated": [],
-  "generatedAt": "2026-12-05T18:16:57.892Z",
+  "generatedAt": "2026-12-05T19:00:29.683Z",
   "limits": [
     "6 reads go to a path their caller passes, not to this repository.",
     "Statistics confidence is low: fewer than 30 qualifying commits in the window, and fewer than 25 source files reach 10 revisions."
