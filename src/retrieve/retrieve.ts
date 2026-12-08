@@ -63,7 +63,7 @@ export async function retrieve(options: RetrieveOptions): Promise<RetrievalBundl
   const filterResult = metadataFilter(merged, overlay);
 
   // 5. Rerank
-  const { ranked, strategy } = rerank(filterResult.passed, overlay);
+  const { ranked } = rerank(filterResult.passed, overlay);
 
   // 6. Assemble bundle
   const latencyMs = Math.round(performance.now() - startMs);
