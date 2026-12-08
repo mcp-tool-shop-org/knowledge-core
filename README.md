@@ -7,6 +7,7 @@
   <a href="https://github.com/mcp-tool-shop-org/knowledge-core/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
   <a href="https://mcp-tool-shop-org.github.io/knowledge-core/"><img src="https://img.shields.io/badge/docs-landing%20page-teal" alt="Landing Page" /></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/mcp-tool-shop-org/knowledge-core"><img src="https://api.scorecard.dev/projects/github.com/mcp-tool-shop-org/knowledge-core/badge" alt="OpenSSF Scorecard" /></a>
+  <a href="https://www.bestpractices.dev/projects/17773"><img src="https://www.bestpractices.dev/projects/17773/badge" alt="OpenSSF Best Practices" /></a>
 </p>
 
 Role-aware retrieval engine — governed knowledge substrate for [Role OS](https://github.com/mcp-tool-shop-org/role-os).
