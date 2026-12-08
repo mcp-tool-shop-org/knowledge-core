@@ -9,6 +9,7 @@
 
 import type { RoleOverlay } from "../types.js";
 import type { FilteredCandidate } from "./metadata-filter.js";
+import { parseStringArray } from "../validate.js";
 
 export type RankedCandidate = FilteredCandidate & {
   rerank_score: number;
@@ -49,7 +50,7 @@ export function rerank(
     let vocabScore = 0;
     if (overlay) {
       const contentLower = c.content.toLowerCase();
-      const tags: string[] = JSON.parse(c.tags || "[]");
+      const tags = parseStringArray(c.tags);
 
       // Boost phrases
       for (const phrase of overlay.vocabulary.boost_phrases) {

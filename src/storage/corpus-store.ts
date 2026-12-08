@@ -6,7 +6,7 @@
  */
 
 import Database from "better-sqlite3";
-import type { TrustTier, FreshnessStatus, ContentType } from "../types.js";
+import type { TrustTier, ContentType } from "../types.js";
 
 // ── Schema Types ────────────────────────────────────────────────────
 
@@ -129,9 +129,11 @@ export class CorpusStore {
    * Returns chunks joined with document metadata.
    */
   searchFTS(query: string, limit: number = 50): Array<ChunkWithDocument & { bm25_score: number }> {
-    if (!query.trim()) return [];
+    if (!query || !query.trim()) return [];
+    if (!Number.isFinite(limit) || limit <= 0) return [];
+    const safeLimit = Math.floor(limit);
 
-    return this.db.prepare(`
+    const stmt = this.db.prepare(`
       SELECT c.*, d.source_id, d.title, d.document_type, d.domain, d.trust_tier, d.updated_at,
              -rank AS bm25_score
       FROM chunks_fts fts
@@ -140,7 +142,25 @@ export class CorpusStore {
       WHERE chunks_fts MATCH ?
       ORDER BY rank
       LIMIT ?
-    `).all(query, limit) as Array<ChunkWithDocument & { bm25_score: number }>;
+    `);
+
+    try {
+      return stmt.all(query, safeLimit) as Array<ChunkWithDocument & { bm25_score: number }>;
+    } catch {
+      // Fall back to sanitized quoted tokens if caller supplied invalid FTS5 syntax
+      const tokens = query
+        .replace(/[^\w\s-]/g, " ")
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter((t) => /\w/.test(t));
+      if (tokens.length === 0) return [];
+      const sanitized = [...new Set(tokens)].map((t) => `"${t}"`).join(" OR ");
+      try {
+        return stmt.all(sanitized, safeLimit) as Array<ChunkWithDocument & { bm25_score: number }>;
+      } catch {
+        return [];
+      }
+    }
   }
 
   // ── Embedding Operations ────────────────────────────────────────
@@ -149,7 +169,7 @@ export class CorpusStore {
     this.db.prepare(`
       INSERT OR REPLACE INTO embeddings (chunk_id, vector, model, dimensions)
       VALUES (?, ?, ?, ?)
-    `).run(chunkId, Buffer.from(vector.buffer), model, vector.length);
+    `).run(chunkId, Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength), model, vector.length);
   }
 
   getEmbedding(chunkId: string): { vector: Float32Array; model: string } | undefined {
@@ -157,7 +177,7 @@ export class CorpusStore {
       .get(chunkId) as { vector: Buffer; model: string; dimensions: number } | undefined;
     if (!row) return undefined;
     return {
-      vector: new Float32Array(row.vector.buffer, row.vector.byteOffset, row.dimensions),
+      vector: decodeFloat32(row.vector, row.dimensions),
       model: row.model,
     };
   }
@@ -167,7 +187,7 @@ export class CorpusStore {
       .all() as Array<{ chunk_id: string; vector: Buffer; model: string; dimensions: number }>;
     return rows.map((r) => ({
       chunk_id: r.chunk_id,
-      vector: new Float32Array(r.vector.buffer, r.vector.byteOffset, r.dimensions),
+      vector: decodeFloat32(r.vector, r.dimensions),
       model: r.model,
     }));
   }
@@ -194,4 +214,14 @@ export class CorpusStore {
   close(): void {
     this.db.close();
   }
+}
+
+function decodeFloat32(buf: Buffer, dimensions: number): Float32Array {
+  const safeDims = Math.max(0, Math.min(dimensions, Math.floor(buf.byteLength / 4)));
+  if (buf.byteOffset % 4 === 0) {
+    return new Float32Array(buf.buffer, buf.byteOffset, safeDims);
+  }
+  const copy = new Uint8Array(safeDims * 4);
+  copy.set(buf.subarray(0, safeDims * 4));
+  return new Float32Array(copy.buffer);
 }

@@ -2,8 +2,6 @@
 // Keeps type safety at the boundary — ingested JSON must pass these checks.
 
 import type {
-  RoleOverlay,
-  RetrievalBundle,
   TrustTier,
   FreshnessStatus,
   ContentType,
@@ -35,40 +33,62 @@ export type ValidationResult = {
   errors: string[];
 };
 
+export function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+/**
+ * Parse a JSON-encoded string array safely without throwing on malformed or non-array payloads.
+ */
+export function parseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string");
+  } catch {
+    return [];
+  }
+}
+
 function err(errors: string[], msg: string): void {
   errors.push(msg);
 }
 
-function checkString(errors: string[], obj: unknown, field: string, label: string): void {
-  const val = (obj as Record<string, unknown>)[field];
+function ownProp(obj: Record<string, unknown>, field: string): unknown {
+  return Object.hasOwn(obj, field) ? obj[field] : undefined;
+}
+
+function checkString(errors: string[], obj: Record<string, unknown>, field: string, label: string): void {
+  const val = ownProp(obj, field);
   if (typeof val !== "string" || val.length === 0) {
     err(errors, `${label}.${field} must be a non-empty string`);
   }
 }
 
-function checkStringArray(errors: string[], obj: unknown, field: string, label: string): void {
-  const val = (obj as Record<string, unknown>)[field];
+function checkStringArray(errors: string[], obj: Record<string, unknown>, field: string, label: string): void {
+  const val = ownProp(obj, field);
   if (!Array.isArray(val) || !val.every((v) => typeof v === "string")) {
     err(errors, `${label}.${field} must be an array of strings`);
   }
 }
 
-function checkNumber(errors: string[], obj: unknown, field: string, label: string): void {
-  const val = (obj as Record<string, unknown>)[field];
-  if (typeof val !== "number" || Number.isNaN(val)) {
+function checkNumber(errors: string[], obj: Record<string, unknown>, field: string, label: string): void {
+  const val = ownProp(obj, field);
+  if (typeof val !== "number" || !Number.isFinite(val)) {
     err(errors, `${label}.${field} must be a number`);
   }
 }
 
 function checkEnum<T extends string>(
   errors: string[],
-  obj: unknown,
+  obj: Record<string, unknown>,
   field: string,
   allowed: T[],
   label: string,
 ): void {
-  const val = (obj as Record<string, unknown>)[field];
-  if (!allowed.includes(val as T)) {
+  const val = ownProp(obj, field);
+  if (typeof val !== "string" || !allowed.includes(val as T)) {
     err(errors, `${label}.${field} must be one of: ${allowed.join(", ")}`);
   }
 }
@@ -77,45 +97,54 @@ function checkEnum<T extends string>(
 
 export function validateOverlay(data: unknown): ValidationResult {
   const errors: string[] = [];
-  if (!data || typeof data !== "object") {
+  if (!isPlainObject(data)) {
     return { valid: false, errors: ["Overlay must be an object"] };
   }
 
-  const o = data as Record<string, unknown>;
+  const o = data;
 
-  if (o.version !== "1.0") err(errors, "version must be '1.0'");
+  if (ownProp(o, "version") !== "1.0") err(errors, "version must be '1.0'");
   checkString(errors, o, "role_id", "overlay");
   checkString(errors, o, "label", "overlay");
   checkString(errors, o, "mission", "overlay");
   checkStringArray(errors, o, "anti_goals", "overlay");
 
   // vocabulary
-  if (!o.vocabulary || typeof o.vocabulary !== "object") {
+  const vocab = ownProp(o, "vocabulary");
+  if (!isPlainObject(vocab)) {
     err(errors, "overlay.vocabulary must be an object");
   } else {
-    const v = o.vocabulary as Record<string, unknown>;
-    checkStringArray(errors, v, "preferred_terms", "vocabulary");
-    checkStringArray(errors, v, "boost_phrases", "vocabulary");
-    if (v.synonyms && typeof v.synonyms !== "object") {
-      err(errors, "vocabulary.synonyms must be an object");
+    checkStringArray(errors, vocab, "preferred_terms", "vocabulary");
+    checkStringArray(errors, vocab, "boost_phrases", "vocabulary");
+    const synonyms = ownProp(vocab, "synonyms");
+    if (synonyms !== undefined) {
+      if (!isPlainObject(synonyms)) {
+        err(errors, "vocabulary.synonyms must be an object");
+      } else {
+        for (const [k, vals] of Object.entries(synonyms)) {
+          if (!Array.isArray(vals) || !vals.every((item) => typeof item === "string")) {
+            err(errors, `vocabulary.synonyms.${k} must be an array of strings`);
+          }
+        }
+      }
     }
   }
 
   // source_policy
-  if (!o.source_policy || typeof o.source_policy !== "object") {
+  const sourcePolicy = ownProp(o, "source_policy");
+  if (!isPlainObject(sourcePolicy)) {
     err(errors, "overlay.source_policy must be an object");
   } else {
-    const sp = o.source_policy as Record<string, unknown>;
-    if (!Array.isArray(sp.preferred_sources)) {
+    if (!Array.isArray(ownProp(sourcePolicy, "preferred_sources"))) {
       err(errors, "source_policy.preferred_sources must be an array");
     }
   }
 
   // retrieval_policy
-  if (!o.retrieval_policy || typeof o.retrieval_policy !== "object") {
+  const rp = ownProp(o, "retrieval_policy");
+  if (!isPlainObject(rp)) {
     err(errors, "overlay.retrieval_policy must be an object");
   } else {
-    const rp = o.retrieval_policy as Record<string, unknown>;
     checkNumber(errors, rp, "max_selected_chunks", "retrieval_policy");
     checkNumber(errors, rp, "lexical_weight", "retrieval_policy");
     checkNumber(errors, rp, "semantic_weight", "retrieval_policy");
@@ -124,12 +153,12 @@ export function validateOverlay(data: unknown): ValidationResult {
 
     // Weights must sum to ~1.0 (±0.01 tolerance)
     const weights = [
-      rp.lexical_weight as number,
-      rp.semantic_weight as number,
-      rp.metadata_weight as number,
-      rp.rerank_weight as number,
+      ownProp(rp, "lexical_weight"),
+      ownProp(rp, "semantic_weight"),
+      ownProp(rp, "metadata_weight"),
+      ownProp(rp, "rerank_weight"),
     ];
-    if (weights.every((w) => typeof w === "number")) {
+    if (weights.every((w): w is number => typeof w === "number" && Number.isFinite(w))) {
       const sum = weights.reduce((a, b) => a + b, 0);
       if (Math.abs(sum - 1.0) > 0.01) {
         err(errors, `retrieval_policy weights must sum to 1.0, got ${sum.toFixed(3)}`);
@@ -138,23 +167,24 @@ export function validateOverlay(data: unknown): ValidationResult {
   }
 
   // synthesis_policy
-  if (!o.synthesis_policy || typeof o.synthesis_policy !== "object") {
+  const synthPolicy = ownProp(o, "synthesis_policy");
+  if (!isPlainObject(synthPolicy)) {
     err(errors, "overlay.synthesis_policy must be an object");
   } else {
-    const sp = o.synthesis_policy as Record<string, unknown>;
-    checkStringArray(errors, sp, "prioritize", "synthesis_policy");
-    checkStringArray(errors, sp, "avoid", "synthesis_policy");
-    if (sp.citation_style !== undefined) {
-      checkEnum(errors, sp, "citation_style", CITATION_STYLES, "synthesis_policy");
+    checkStringArray(errors, synthPolicy, "prioritize", "synthesis_policy");
+    checkStringArray(errors, synthPolicy, "avoid", "synthesis_policy");
+    if (ownProp(synthPolicy, "citation_style") !== undefined) {
+      checkEnum(errors, synthPolicy, "citation_style", CITATION_STYLES, "synthesis_policy");
     }
   }
 
   // eval_profile
-  if (!o.eval_profile || typeof o.eval_profile !== "object") {
+  const evalProfile = ownProp(o, "eval_profile");
+  if (!isPlainObject(evalProfile)) {
     err(errors, "overlay.eval_profile must be an object");
   } else {
-    checkString(errors, o.eval_profile, "golden_set_id", "eval_profile");
-    checkStringArray(errors, o.eval_profile, "distinctiveness_checks", "eval_profile");
+    checkString(errors, evalProfile, "golden_set_id", "eval_profile");
+    checkStringArray(errors, evalProfile, "distinctiveness_checks", "eval_profile");
   }
 
   return { valid: errors.length === 0, errors };
@@ -164,32 +194,36 @@ export function validateOverlay(data: unknown): ValidationResult {
 
 export function validateBundle(data: unknown): ValidationResult {
   const errors: string[] = [];
-  if (!data || typeof data !== "object") {
+  if (!isPlainObject(data)) {
     return { valid: false, errors: ["Bundle must be an object"] };
   }
 
-  const b = data as Record<string, unknown>;
+  const b = data;
 
-  if (b.version !== "1.0") err(errors, "version must be '1.0'");
+  if (ownProp(b, "version") !== "1.0") err(errors, "version must be '1.0'");
   checkString(errors, b, "role_id", "bundle");
 
   // query trace
-  if (!b.query || typeof b.query !== "object") {
+  const query = ownProp(b, "query");
+  if (!isPlainObject(query)) {
     err(errors, "bundle.query must be an object");
   } else {
-    checkString(errors, b.query, "task_text", "query");
-    checkStringArray(errors, b.query, "lexical_query", "query");
-    checkStringArray(errors, b.query, "semantic_query", "query");
-    checkString(errors, b.query, "generated_at", "query");
+    if (typeof ownProp(query, "task_text") !== "string") {
+      err(errors, "query.task_text must be a string");
+    }
+    checkStringArray(errors, query, "lexical_query", "query");
+    checkStringArray(errors, query, "semantic_query", "query");
+    checkString(errors, query, "generated_at", "query");
   }
 
   // selected chunks
-  if (!Array.isArray(b.selected)) {
+  const selected = ownProp(b, "selected");
+  if (!Array.isArray(selected)) {
     err(errors, "bundle.selected must be an array");
   } else {
-    for (let i = 0; i < (b.selected as unknown[]).length; i++) {
-      const chunk = (b.selected as Record<string, unknown>[])[i];
-      if (!chunk || typeof chunk !== "object") {
+    for (let i = 0; i < selected.length; i++) {
+      const chunk = selected[i];
+      if (!isPlainObject(chunk)) {
         err(errors, `selected[${i}] must be an object`);
         continue;
       }
@@ -197,39 +231,45 @@ export function validateBundle(data: unknown): ValidationResult {
       checkString(errors, chunk, "content", `selected[${i}]`);
       checkEnum(errors, chunk, "content_type", CONTENT_TYPES, `selected[${i}]`);
 
-      if (chunk.metadata && typeof chunk.metadata === "object") {
-        const m = chunk.metadata as Record<string, unknown>;
-        checkEnum(errors, m, "trust_tier", TRUST_TIERS, `selected[${i}].metadata`);
-        if (m.freshness && typeof m.freshness === "object") {
-          checkEnum(errors, m.freshness, "status", FRESHNESS_STATUSES, `selected[${i}].metadata.freshness`);
+      const meta = ownProp(chunk, "metadata");
+      if (isPlainObject(meta)) {
+        checkEnum(errors, meta, "trust_tier", TRUST_TIERS, `selected[${i}].metadata`);
+        const freshness = ownProp(meta, "freshness");
+        if (isPlainObject(freshness)) {
+          checkEnum(errors, freshness, "status", FRESHNESS_STATUSES, `selected[${i}].metadata.freshness`);
         }
       }
     }
   }
 
   // rejected
-  if (!Array.isArray(b.rejected)) {
+  const rejected = ownProp(b, "rejected");
+  if (!Array.isArray(rejected)) {
     err(errors, "bundle.rejected must be an array");
   } else {
-    for (let i = 0; i < (b.rejected as unknown[]).length; i++) {
-      const r = (b.rejected as Record<string, unknown>[])[i];
-      if (!r || typeof r !== "object") continue;
+    for (let i = 0; i < rejected.length; i++) {
+      const r = rejected[i];
+      if (!isPlainObject(r)) {
+        err(errors, `rejected[${i}] must be an object`);
+        continue;
+      }
       checkString(errors, r, "chunk_id", `rejected[${i}]`);
       checkEnum(errors, r, "reason", REJECTION_REASONS, `rejected[${i}]`);
     }
   }
 
   // warnings
-  if (Array.isArray(b.warnings)) {
-    for (let i = 0; i < (b.warnings as unknown[]).length; i++) {
-      const w = (b.warnings as Record<string, unknown>[])[i];
-      if (!w || typeof w !== "object") continue;
+  const warnings = ownProp(b, "warnings");
+  if (Array.isArray(warnings)) {
+    for (let i = 0; i < warnings.length; i++) {
+      const w = warnings[i];
+      if (!isPlainObject(w)) continue;
       checkEnum(errors, w, "code", WARNING_CODES, `warnings[${i}]`);
     }
   }
 
   // provenance
-  if (!b.provenance || typeof b.provenance !== "object") {
+  if (!isPlainObject(ownProp(b, "provenance"))) {
     err(errors, "bundle.provenance must be an object");
   }
 

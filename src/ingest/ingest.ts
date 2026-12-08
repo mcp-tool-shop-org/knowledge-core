@@ -62,7 +62,19 @@ export function ingestCorpusData(store: CorpusStore, corpus: FixtureCorpus): Ing
   let docsIngested = 0;
   let chunksIngested = 0;
 
+  if (!corpus || !Array.isArray(corpus.documents)) {
+    return {
+      documents_ingested: 0,
+      chunks_ingested: 0,
+      errors: ["Invalid corpus: documents array is required"],
+    };
+  }
+
   for (const doc of corpus.documents) {
+    if (!doc || typeof doc !== "object") {
+      errors.push("Invalid document entry");
+      continue;
+    }
     try {
       store.insertDocument({
         document_id: doc.document_id,
@@ -75,7 +87,16 @@ export function ingestCorpusData(store: CorpusStore, corpus: FixtureCorpus): Ing
       });
       docsIngested++;
 
+      if (!Array.isArray(doc.chunks)) {
+        errors.push(`Document ${doc.document_id}: chunks must be an array`);
+        continue;
+      }
+
       for (const chunk of doc.chunks) {
+        if (!chunk || typeof chunk !== "object") {
+          errors.push(`Document ${doc.document_id}: invalid chunk entry`);
+          continue;
+        }
         try {
           store.insertChunk({
             chunk_id: chunk.chunk_id,

@@ -9,6 +9,7 @@
 
 import type { RoleOverlay, RejectedCandidate } from "../types.js";
 import type { MergedCandidate } from "./merge-candidates.js";
+import { parseStringArray } from "../validate.js";
 
 export type FilteredCandidate = MergedCandidate & {
   metadata_score: number;
@@ -64,7 +65,7 @@ export function metadataFilter(
 
     // ── Role Exclusion Check ────────────────────────────────────
     if (overlay) {
-      const excludedRoles: string[] = JSON.parse(candidate.excluded_roles || "[]");
+      const excludedRoles = parseStringArray(candidate.excluded_roles);
       if (excludedRoles.includes(overlay.role_id)) {
         rejected.push({
           chunk_id: candidate.chunk_id,
@@ -77,7 +78,7 @@ export function metadataFilter(
 
     // ── Applicable Roles Check ──────────────────────────────────
     if (overlay) {
-      const applicableRoles: string[] = JSON.parse(candidate.applicable_roles || "[]");
+      const applicableRoles = parseStringArray(candidate.applicable_roles);
       if (applicableRoles.length > 0 && !applicableRoles.includes(overlay.role_id)) {
         // Not hard-rejected, but penalized
         metadataScore *= (1 - (overlay.retrieval_policy.role_mismatch_penalty ?? 0.5));
@@ -92,7 +93,7 @@ export function metadataFilter(
     if (overlay?.retrieval_policy.freshness_max_age_days && candidate.updated_at) {
       const updatedAt = new Date(candidate.updated_at);
       const ageDays = (now.getTime() - updatedAt.getTime()) / (1000 * 60 * 60 * 24);
-      if (ageDays > overlay.retrieval_policy.freshness_max_age_days) {
+      if (Number.isFinite(ageDays) && ageDays > overlay.retrieval_policy.freshness_max_age_days) {
         metadataScore *= (1 - (overlay.retrieval_policy.stale_penalty ?? 0.5));
         overlayHits.push(`penalty:stale(${Math.round(ageDays)}d > ${overlay.retrieval_policy.freshness_max_age_days}d)`);
         staleCount++;
@@ -101,8 +102,9 @@ export function metadataFilter(
 
     // ── Trust Tier Boost ────────────────────────────────────────
     if (overlay?.source_policy.trust_tier_boosts) {
-      const boost = overlay.source_policy.trust_tier_boosts[candidate.trust_tier as keyof typeof overlay.source_policy.trust_tier_boosts];
-      if (boost !== undefined) {
+      const boosts = overlay.source_policy.trust_tier_boosts as Record<string, unknown>;
+      const boost = Object.hasOwn(boosts, candidate.trust_tier) ? boosts[candidate.trust_tier] : undefined;
+      if (typeof boost === "number" && Number.isFinite(boost)) {
         metadataScore *= boost;
         overlayHits.push(`boost:trust-tier(${candidate.trust_tier}×${boost})`);
       }
@@ -110,8 +112,9 @@ export function metadataFilter(
 
     // ── Document Type Boost ─────────────────────────────────────
     if (overlay?.source_policy.document_type_boosts) {
-      const boost = overlay.source_policy.document_type_boosts[candidate.document_type];
-      if (boost !== undefined) {
+      const boosts = overlay.source_policy.document_type_boosts;
+      const boost = Object.hasOwn(boosts, candidate.document_type) ? boosts[candidate.document_type] : undefined;
+      if (typeof boost === "number" && Number.isFinite(boost)) {
         metadataScore *= boost;
         overlayHits.push(`boost:doc-type(${candidate.document_type}×${boost})`);
       }
@@ -119,8 +122,9 @@ export function metadataFilter(
 
     // ── Domain Boost ────────────────────────────────────────────
     if (overlay?.source_policy.domain_boosts) {
-      const boost = overlay.source_policy.domain_boosts[candidate.domain];
-      if (boost !== undefined) {
+      const boosts = overlay.source_policy.domain_boosts;
+      const boost = Object.hasOwn(boosts, candidate.domain) ? boosts[candidate.domain] : undefined;
+      if (typeof boost === "number" && Number.isFinite(boost)) {
         metadataScore *= boost;
         overlayHits.push(`boost:domain(${candidate.domain}×${boost})`);
       }

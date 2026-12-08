@@ -19,6 +19,7 @@ import type {
 } from "../types.js";
 import type { RankedCandidate } from "./rerank.js";
 import type { BuiltQuery } from "./build-query.js";
+import { parseStringArray } from "../validate.js";
 
 export type AssembleInput = {
   roleId: string;
@@ -39,7 +40,8 @@ export type AssembleInput = {
  * Assemble the final RetrievalBundle from pipeline results.
  */
 export function assembleBundle(input: AssembleInput): RetrievalBundle {
-  const maxChunks = input.overlay?.retrieval_policy.max_selected_chunks ?? 10;
+  const rawMax = input.overlay?.retrieval_policy.max_selected_chunks ?? 10;
+  const maxChunks = Number.isFinite(rawMax) ? Math.max(0, Math.floor(rawMax)) : 10;
   const selected = input.ranked.slice(0, maxChunks);
   const budgetCut = input.ranked.slice(maxChunks);
 
@@ -55,9 +57,9 @@ export function assembleBundle(input: AssembleInput): RetrievalBundle {
 
   // Build selected chunks
   const selectedChunks: RetrievedChunk[] = selected.map((c) => {
-    const tags: string[] = JSON.parse(c.tags || "[]");
-    const applicableRoles: string[] = JSON.parse(c.applicable_roles || "[]");
-    const excludedRoles: string[] = JSON.parse(c.excluded_roles || "[]");
+    const tags = parseStringArray(c.tags);
+    const applicableRoles = parseStringArray(c.applicable_roles);
+    const excludedRoles = parseStringArray(c.excluded_roles);
 
     const freshnessStatus = computeFreshness(c.updated_at, input.overlay);
 
@@ -141,7 +143,9 @@ export function assembleBundle(input: AssembleInput): RetrievalBundle {
 
 function computeFreshness(updatedAt: string, overlay: RoleOverlay | null): FreshnessStatus {
   if (!updatedAt) return "undated";
-  const ageDays = (Date.now() - new Date(updatedAt).getTime()) / (1000 * 60 * 60 * 24);
+  const ts = new Date(updatedAt).getTime();
+  if (!Number.isFinite(ts)) return "undated";
+  const ageDays = (Date.now() - ts) / (1000 * 60 * 60 * 24);
   const maxAge = overlay?.retrieval_policy.freshness_max_age_days ?? 365;
 
   if (ageDays < maxAge * 0.5) return "fresh";
@@ -157,11 +161,24 @@ function guessSourceType(sourceId: string): string {
 
 function buildSummary(selected: RetrievedChunk[], input: AssembleInput): RetrievalSummary {
   const trustBreakdown: Record<string, number> = { authoritative: 0, preferred: 0, general: 0, untrusted: 0 };
-  const sourceBreakdown: Record<string, number> = {};
+  const sourceCounts = new Map<string, number>();
 
   for (const chunk of selected) {
-    trustBreakdown[chunk.metadata.trust_tier] = (trustBreakdown[chunk.metadata.trust_tier] ?? 0) + 1;
-    sourceBreakdown[chunk.source_id] = (sourceBreakdown[chunk.source_id] ?? 0) + 1;
+    const tier = chunk.metadata.trust_tier;
+    if (Object.hasOwn(trustBreakdown, tier)) {
+      trustBreakdown[tier] += 1;
+    }
+    sourceCounts.set(chunk.source_id, (sourceCounts.get(chunk.source_id) ?? 0) + 1);
+  }
+
+  const sourceBreakdown: Record<string, number> = {};
+  for (const [sourceId, count] of sourceCounts) {
+    Object.defineProperty(sourceBreakdown, sourceId, {
+      value: count,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
 
   return {

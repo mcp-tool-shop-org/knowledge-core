@@ -31,9 +31,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       matrix:
         node-version: [20, 22]
@@ -52,6 +57,7 @@ jobs:
         run: npx --yes @dogfood-lab/atlas@1.28.0 check
       - run: npm ci
       - run: npm run check
+      - run: npm run build
       - id: tests
         run: npm test -- --coverage.enabled=${{ env.COVERAGE_LEG == 'true' }} --reporter=default --reporter=junit --outputFile.junit=junit.xml
       # The codecov job below uploads what these two steps save; this job

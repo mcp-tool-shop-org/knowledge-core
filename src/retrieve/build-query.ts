@@ -52,7 +52,7 @@ export function buildQuery(
     }
 
     // Expand synonyms
-    for (const [canonical, synonyms] of Object.entries(overlay.vocabulary.synonyms)) {
+    for (const [canonical, synonyms] of Object.entries(overlay.vocabulary.synonyms ?? {})) {
       if (expandedTerms.some((t) => t.toLowerCase().includes(canonical.toLowerCase()))) {
         expandedTerms.push(...synonyms.slice(0, 2));
         applied.push(`vocab:synonym(${canonical})`);
@@ -69,6 +69,9 @@ export function buildQuery(
     .filter((t) => t.length > 1)
     .map((t) => `"${t}"`)
     .join(" OR ");
+
+  // Safe fallback: tokenize raw taskText into quoted FTS5 literals, never raw operators/punctuation
+  const safeFallbackFts = ftsQuery || sanitizeFtsFallback(taskText);
 
   // Semantic query: task text + overlay mission context
   let semanticText = taskText;
@@ -92,11 +95,21 @@ export function buildQuery(
 
   return {
     lexical_terms: expandedTerms,
-    lexical_fts_query: ftsQuery || taskText, // fallback to raw task if expansion is empty
+    lexical_fts_query: safeFallbackFts,
     semantic_text: semanticText,
     metadata_filters: metadataFilters,
     applied_overlay_rules: applied,
   };
+}
+
+function sanitizeFtsFallback(text: string): string {
+  const tokens = text
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, " ")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => /\w/.test(t));
+  return [...new Set(tokens)].map((t) => `"${t}"`).join(" OR ");
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
