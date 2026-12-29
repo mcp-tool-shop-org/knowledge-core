@@ -29,8 +29,24 @@ export type FilterResult = {
 export function metadataFilter(
   candidates: MergedCandidate[],
   overlay: RoleOverlay | null,
-  now: Date = new Date(),
+  roleId?: string,
+  now?: Date,
+): FilterResult;
+export function metadataFilter(
+  candidates: MergedCandidate[],
+  overlay: RoleOverlay | null,
+  now?: Date,
+): FilterResult;
+export function metadataFilter(
+  candidates: MergedCandidate[],
+  overlay: RoleOverlay | null,
+  roleIdOrNow?: string | Date,
+  nowArg?: Date,
 ): FilterResult {
+  const explicitRoleId = typeof roleIdOrNow === "string" ? roleIdOrNow : undefined;
+  const now = roleIdOrNow instanceof Date ? roleIdOrNow : (nowArg ?? new Date());
+  const effectiveRoleId = explicitRoleId?.trim() || overlay?.role_id?.trim() || undefined;
+
   const passed: FilteredCandidate[] = [];
   const rejected: RejectedCandidate[] = [];
   let forbiddenHits = 0;
@@ -43,7 +59,7 @@ export function metadataFilter(
     let rejectReason: RejectedCandidate["reason"] | null = null;
     let rejectNotes = "";
 
-    // ── Forbidden Source Check ──────────────────────────────────
+    // ── Forbidden Source Check (strict precedence over allowed/preferred) ──
     if (overlay?.source_policy.forbidden_sources) {
       for (const rule of overlay.source_policy.forbidden_sources) {
         if (matchesPattern(candidate.source_id, rule.pattern) ||
@@ -63,27 +79,59 @@ export function metadataFilter(
       continue;
     }
 
-    // ── Role Exclusion Check ────────────────────────────────────
-    if (overlay) {
+    // ── Allowed Source Check ────────────────────────────────────
+    const allowedSources = overlay?.source_policy.allowed_sources;
+    if (allowedSources && allowedSources.length > 0) {
+      const isAllowed = allowedSources.some(
+        (rule) =>
+          matchesPattern(candidate.source_id, rule.pattern) ||
+          matchesPattern(candidate.document_type, rule.pattern) ||
+          matchesPattern(candidate.domain, rule.pattern),
+      );
+      if (!isAllowed) {
+        forbiddenHits++;
+        rejected.push({
+          chunk_id: candidate.chunk_id,
+          reason: "forbidden_source",
+          notes: `Source '${candidate.source_id}' (${candidate.document_type}/${candidate.domain}) not in allowed_sources`,
+        });
+        continue;
+      }
+    }
+
+    // ── Role Exclusion Check (unconditional, even without overlay) ──
+    if (effectiveRoleId) {
       const excludedRoles = parseStringArray(candidate.excluded_roles);
-      if (excludedRoles.includes(overlay.role_id)) {
+      if (excludedRoles.includes(effectiveRoleId)) {
         rejected.push({
           chunk_id: candidate.chunk_id,
           reason: "role_mismatch",
-          notes: `Chunk explicitly excludes role: ${overlay.role_id}`,
+          notes: `Chunk explicitly excludes role: ${effectiveRoleId}`,
         });
         continue;
       }
     }
 
     // ── Applicable Roles Check ──────────────────────────────────
-    if (overlay) {
-      const applicableRoles = parseStringArray(candidate.applicable_roles);
-      if (applicableRoles.length > 0 && !applicableRoles.includes(overlay.role_id)) {
+    const applicableRoles = parseStringArray(candidate.applicable_roles);
+    if (overlay === null) {
+      // no_overlay fallback: shared corpus only (or explicitly scoped to effectiveRoleId)
+      if (applicableRoles.length > 0 && (!effectiveRoleId || !applicableRoles.includes(effectiveRoleId))) {
+        rejected.push({
+          chunk_id: candidate.chunk_id,
+          reason: "role_mismatch",
+          notes: effectiveRoleId
+            ? `Chunk restricted to roles [${applicableRoles.join(", ")}] — excluded for ${effectiveRoleId} without overlay`
+            : `Chunk restricted to roles [${applicableRoles.join(", ")}] — shared corpus only without overlay`,
+        });
+        continue;
+      }
+    } else if (effectiveRoleId) {
+      if (applicableRoles.length > 0 && !applicableRoles.includes(effectiveRoleId)) {
         // Not hard-rejected, but penalized
         metadataScore *= (1 - (overlay.retrieval_policy.role_mismatch_penalty ?? 0.5));
         overlayHits.push(`penalty:role-mismatch(-${overlay.retrieval_policy.role_mismatch_penalty ?? 0.5})`);
-      } else if (applicableRoles.includes(overlay.role_id)) {
+      } else if (applicableRoles.includes(effectiveRoleId)) {
         metadataScore *= 1.3;
         overlayHits.push("boost:applicable-role");
       }
@@ -158,6 +206,8 @@ export function metadataFilter(
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
-function matchesPattern(value: string, pattern: string): boolean {
-  return value.toLowerCase().includes(pattern.toLowerCase());
+export function matchesPattern(value: string, pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (trimmed.length === 0) return false;
+  return value.toLowerCase().includes(trimmed.toLowerCase());
 }

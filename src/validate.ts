@@ -66,6 +66,61 @@ function checkString(errors: string[], obj: Record<string, unknown>, field: stri
   }
 }
 
+function checkTrimmedString(errors: string[], obj: Record<string, unknown>, field: string, label: string): void {
+  const val = ownProp(obj, field);
+  if (typeof val !== "string" || val.trim().length === 0) {
+    err(errors, `${label}.${field} must be a non-empty string`);
+  }
+}
+
+function checkSourceRules(
+  errors: string[],
+  sourcePolicy: Record<string, unknown>,
+  field: string,
+  required: boolean,
+): void {
+  const val = ownProp(sourcePolicy, field);
+  if (val === undefined) {
+    if (required) {
+      err(errors, `source_policy.${field} must be an array`);
+    }
+    return;
+  }
+  if (!Array.isArray(val)) {
+    err(errors, `source_policy.${field} must be an array`);
+    return;
+  }
+  for (let i = 0; i < val.length; i++) {
+    const rule = val[i];
+    const ruleLabel = `source_policy.${field}[${i}]`;
+    if (!isPlainObject(rule)) {
+      err(errors, `${ruleLabel} must be an object`);
+      continue;
+    }
+    checkTrimmedString(errors, rule, "pattern", ruleLabel);
+    checkTrimmedString(errors, rule, "reason", ruleLabel);
+    const boost = ownProp(rule, "boost");
+    if (boost !== undefined) {
+      if (typeof boost !== "number" || !Number.isFinite(boost) || boost <= 0) {
+        err(errors, `${ruleLabel}.boost must be a finite positive number`);
+      }
+    }
+  }
+}
+
+function checkUnitInterval(
+  errors: string[],
+  obj: Record<string, unknown>,
+  field: string,
+  label: string,
+): void {
+  const val = ownProp(obj, field);
+  if (val === undefined) return;
+  if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 1) {
+    err(errors, `${label}.${field} must be a number between 0 and 1`);
+  }
+}
+
 function checkStringArray(errors: string[], obj: Record<string, unknown>, field: string, label: string): void {
   const val = ownProp(obj, field);
   if (!Array.isArray(val) || !val.every((v) => typeof v === "string")) {
@@ -104,7 +159,7 @@ export function validateOverlay(data: unknown): ValidationResult {
   const o = data;
 
   if (ownProp(o, "version") !== "1.0") err(errors, "version must be '1.0'");
-  checkString(errors, o, "role_id", "overlay");
+  checkTrimmedString(errors, o, "role_id", "overlay");
   checkString(errors, o, "label", "overlay");
   checkString(errors, o, "mission", "overlay");
   checkStringArray(errors, o, "anti_goals", "overlay");
@@ -135,9 +190,9 @@ export function validateOverlay(data: unknown): ValidationResult {
   if (!isPlainObject(sourcePolicy)) {
     err(errors, "overlay.source_policy must be an object");
   } else {
-    if (!Array.isArray(ownProp(sourcePolicy, "preferred_sources"))) {
-      err(errors, "source_policy.preferred_sources must be an array");
-    }
+    checkSourceRules(errors, sourcePolicy, "preferred_sources", true);
+    checkSourceRules(errors, sourcePolicy, "allowed_sources", false);
+    checkSourceRules(errors, sourcePolicy, "forbidden_sources", false);
   }
 
   // retrieval_policy
@@ -150,6 +205,8 @@ export function validateOverlay(data: unknown): ValidationResult {
     checkNumber(errors, rp, "semantic_weight", "retrieval_policy");
     checkNumber(errors, rp, "metadata_weight", "retrieval_policy");
     checkNumber(errors, rp, "rerank_weight", "retrieval_policy");
+    checkUnitInterval(errors, rp, "stale_penalty", "retrieval_policy");
+    checkUnitInterval(errors, rp, "role_mismatch_penalty", "retrieval_policy");
 
     // Weights must sum to ~1.0 (±0.01 tolerance)
     const weights = [

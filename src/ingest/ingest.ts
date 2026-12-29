@@ -70,52 +70,54 @@ export function ingestCorpusData(store: CorpusStore, corpus: FixtureCorpus): Ing
     };
   }
 
-  for (const doc of corpus.documents) {
-    if (!doc || typeof doc !== "object") {
-      errors.push("Invalid document entry");
-      continue;
-    }
-    try {
-      store.insertDocument({
-        document_id: doc.document_id,
-        source_id: doc.source_id,
-        title: doc.title,
-        document_type: doc.document_type,
-        domain: doc.domain,
-        trust_tier: doc.trust_tier,
-        updated_at: doc.updated_at,
-      });
-      docsIngested++;
-
-      if (!Array.isArray(doc.chunks)) {
-        errors.push(`Document ${doc.document_id}: chunks must be an array`);
+  store.transaction(() => {
+    for (const doc of corpus.documents) {
+      if (!doc || typeof doc !== "object") {
+        errors.push("Invalid document entry");
         continue;
       }
+      try {
+        store.insertDocument({
+          document_id: doc.document_id,
+          source_id: doc.source_id,
+          title: doc.title,
+          document_type: doc.document_type,
+          domain: doc.domain,
+          trust_tier: doc.trust_tier,
+          updated_at: doc.updated_at,
+        });
+        docsIngested++;
 
-      for (const chunk of doc.chunks) {
-        if (!chunk || typeof chunk !== "object") {
-          errors.push(`Document ${doc.document_id}: invalid chunk entry`);
+        if (!Array.isArray(doc.chunks)) {
+          errors.push(`Document ${doc.document_id}: chunks must be an array`);
           continue;
         }
-        try {
-          store.insertChunk({
-            chunk_id: chunk.chunk_id,
-            document_id: doc.document_id,
-            content: chunk.content,
-            content_type: chunk.content_type,
-            tags: JSON.stringify(chunk.tags || []),
-            applicable_roles: JSON.stringify(chunk.applicable_roles || []),
-            excluded_roles: JSON.stringify(chunk.excluded_roles || []),
-          });
-          chunksIngested++;
-        } catch (e) {
-          errors.push(`Chunk ${chunk.chunk_id}: ${(e as Error).message}`);
+
+        for (const chunk of doc.chunks) {
+          if (!chunk || typeof chunk !== "object") {
+            errors.push(`Document ${doc.document_id}: invalid chunk entry`);
+            continue;
+          }
+          try {
+            store.insertChunk({
+              chunk_id: chunk.chunk_id,
+              document_id: doc.document_id,
+              content: chunk.content,
+              content_type: chunk.content_type,
+              tags: JSON.stringify(chunk.tags || []),
+              applicable_roles: JSON.stringify(chunk.applicable_roles || []),
+              excluded_roles: JSON.stringify(chunk.excluded_roles || []),
+            });
+            chunksIngested++;
+          } catch (e) {
+            errors.push(`Chunk ${chunk.chunk_id}: ${(e as Error).message}`);
+          }
         }
+      } catch (e) {
+        errors.push(`Document ${doc.document_id}: ${(e as Error).message}`);
       }
-    } catch (e) {
-      errors.push(`Document ${doc.document_id}: ${(e as Error).message}`);
     }
-  }
+  });
 
   return {
     documents_ingested: docsIngested,
