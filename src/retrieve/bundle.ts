@@ -34,6 +34,8 @@ export type AssembleInput = {
   candidatePoolSize: number;
   dedupedCount: number;
   latencyMs: number;
+  semanticDegraded?: boolean;
+  semanticFallbackReason?: string;
 };
 
 /**
@@ -110,12 +112,19 @@ export function assembleBundle(input: AssembleInput): RetrievalBundle {
   const warnings = buildWarnings(selectedChunks, input, provenance);
 
   // Diagnostics
+  const droppedStaleCount = allRejected.filter((r) => r.reason === "stale").length;
   const diagnostics: RetrievalDiagnostics = {
     latency_ms: input.latencyMs,
     candidate_pool_size: input.candidatePoolSize,
     deduped_count: input.dedupedCount,
     dropped_forbidden_count: input.forbiddenHits,
-    dropped_stale_count: input.staleCount,
+    dropped_stale_count: droppedStaleCount,
+    ...(input.semanticDegraded
+      ? {
+          semantic_degraded: true,
+          semantic_fallback_reason: input.semanticFallbackReason,
+        }
+      : {}),
   };
 
   return {
@@ -155,7 +164,6 @@ function computeFreshness(updatedAt: string, overlay: RoleOverlay | null): Fresh
 
 function guessSourceType(sourceId: string): string {
   if (sourceId.includes("internal")) return "internal-document";
-  if (sourceId.includes("owasp") || sourceId.includes("cve")) return "external-reference";
   return "external-reference";
 }
 
@@ -220,8 +228,12 @@ function buildWarnings(selected: RetrievedChunk[], input: AssembleInput, provena
     warnings.push({ code: "ONLY_SHARED_CORPUS", message: "No role-specific overlay hits — all from shared corpus" });
   }
 
-  if (input.staleCount > selected.length * 0.5) {
-    warnings.push({ code: "STALE_DOMINANT", message: `${input.staleCount} stale candidates in pool` });
+  const selectedStaleCount = selected.filter((c) => c.metadata.freshness.status === "stale").length;
+  if (selected.length > 0 && selectedStaleCount > selected.length * 0.5) {
+    warnings.push({
+      code: "STALE_DOMINANT",
+      message: `${selectedStaleCount} of ${selected.length} selected chunks are stale`,
+    });
   }
 
   if (input.forbiddenHits > 0) {
@@ -230,6 +242,15 @@ function buildWarnings(selected: RetrievedChunk[], input: AssembleInput, provena
 
   if (provenance.source_ids.length === 1 && selected.length > 2) {
     warnings.push({ code: "LOW_DIVERSITY", message: "All selected chunks from single source" });
+  }
+
+  if (input.semanticDegraded) {
+    warnings.push({
+      code: "SEMANTIC_FALLBACK",
+      message: input.semanticFallbackReason
+        ? `Semantic search unavailable (${input.semanticFallbackReason}) — fell back to lexical retrieval`
+        : "Semantic search unavailable — fell back to lexical retrieval",
+    });
   }
 
   return warnings;

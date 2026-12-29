@@ -1,5 +1,7 @@
 node_modules/
 dist/
+coverage/
+junit.xml
 *.tsbuildinfo
 site/.astro/
 site/dist/

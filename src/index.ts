@@ -43,7 +43,14 @@ export type {
 } from "./types.js";
 
 // ── Validation ──────────────────────────────────────────────────────
-export { validateOverlay, validateBundle, ENUMS } from "./validate.js";
+export {
+  validateOverlay,
+  validateBundle,
+  parseStringArray,
+  parseStrictStringArray,
+  ENUMS,
+} from "./validate.js";
+export type { ValidationResult, StrictStringArrayResult } from "./validate.js";
 
 // ── Storage ─────────────────────────────────────────────────────────
 export { CorpusStore } from "./storage/corpus-store.js";
@@ -52,7 +59,9 @@ export type {
   ChunkRecord,
   ChunkWithDocument,
   NormalizedEmbeddingEntry,
+  NormalizedVectorMatrix,
   EmbeddingBatchEntry,
+  CorpusStoreOptions,
 } from "./storage/corpus-store.js";
 
 // ── Ingestion ───────────────────────────────────────────────────────
@@ -70,8 +79,18 @@ export {
   cosineSimilarity,
   generateEmbedding,
   generateEmbeddings,
+  resolveOllamaEmbedUrl,
+  validateEmbeddingVector,
+  resetSemanticSearchState,
+} from "./retrieve/semantic-search.js";
+export type {
+  SemanticCandidate,
+  EmbeddingFailureReason,
+  EmbeddingCallResult,
+  SemanticSearchStateConfig,
 } from "./retrieve/semantic-search.js";
 export { mergeCandidates } from "./retrieve/merge-candidates.js";
 export { metadataFilter } from "./retrieve/metadata-filter.js";
 export { rerank } from "./retrieve/rerank.js";
+export type { RerankOptions } from "./retrieve/rerank.js";
 export { assembleBundle } from "./retrieve/bundle.js";

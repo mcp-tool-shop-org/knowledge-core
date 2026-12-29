@@ -15,7 +15,7 @@ type FixtureChunk = {
   chunk_id: string;
   content: string;
   content_type: ContentType;
-  tags: string[];
+  tags?: string[];
   applicable_roles?: string[];
   excluded_roles?: string[];
 };
@@ -45,13 +45,54 @@ export type IngestResult = {
   errors: string[];
 };
 
+type FieldValidationResult =
+  | { ok: true; values: string[] }
+  | { ok: false; error: string };
+
+function validateOptionalStringArray(val: unknown, fieldName: string): FieldValidationResult {
+  if (val === undefined) {
+    return { ok: true, values: [] };
+  }
+  if (!Array.isArray(val)) {
+    return { ok: false, error: `${fieldName} must be an array of non-empty strings` };
+  }
+  for (let i = 0; i < val.length; i++) {
+    const item = val[i];
+    if (typeof item !== "string" || item.trim().length === 0) {
+      return { ok: false, error: `${fieldName}[${i}] must be a non-empty string` };
+    }
+  }
+  return { ok: true, values: val as string[] };
+}
+
 /**
  * Ingest a fixture corpus JSON file into the store.
+ * Catches filesystem and JSON parse errors and returns a structured IngestResult.
  */
 export function ingestFixtureCorpus(store: CorpusStore, corpusPath: string): IngestResult {
-  const raw = readFileSync(corpusPath, "utf-8");
-  const corpus: FixtureCorpus = JSON.parse(raw);
-  return ingestCorpusData(store, corpus);
+  let raw: string;
+  try {
+    raw = readFileSync(corpusPath, "utf-8");
+  } catch (e) {
+    return {
+      documents_ingested: 0,
+      chunks_ingested: 0,
+      errors: [`Failed to read corpus file '${corpusPath}': ${(e as Error).message}`],
+    };
+  }
+
+  let corpus: unknown;
+  try {
+    corpus = JSON.parse(raw);
+  } catch (e) {
+    return {
+      documents_ingested: 0,
+      chunks_ingested: 0,
+      errors: [`Failed to parse corpus JSON '${corpusPath}': ${(e as Error).message}`],
+    };
+  }
+
+  return ingestCorpusData(store, corpus as FixtureCorpus);
 }
 
 /**
@@ -62,7 +103,7 @@ export function ingestCorpusData(store: CorpusStore, corpus: FixtureCorpus): Ing
   let docsIngested = 0;
   let chunksIngested = 0;
 
-  if (!corpus || !Array.isArray(corpus.documents)) {
+  if (!corpus || typeof corpus !== "object" || Array.isArray(corpus) || !Array.isArray(corpus.documents)) {
     return {
       documents_ingested: 0,
       chunks_ingested: 0,
@@ -72,10 +113,16 @@ export function ingestCorpusData(store: CorpusStore, corpus: FixtureCorpus): Ing
 
   store.transaction(() => {
     for (const doc of corpus.documents) {
-      if (!doc || typeof doc !== "object") {
+      if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
         errors.push("Invalid document entry");
         continue;
       }
+
+      if (!Array.isArray(doc.chunks)) {
+        errors.push(`Document ${String(doc.document_id ?? "(unknown)")}: chunks must be an array`);
+        continue;
+      }
+
       try {
         store.insertDocument({
           document_id: doc.document_id,
@@ -88,25 +135,39 @@ export function ingestCorpusData(store: CorpusStore, corpus: FixtureCorpus): Ing
         });
         docsIngested++;
 
-        if (!Array.isArray(doc.chunks)) {
-          errors.push(`Document ${doc.document_id}: chunks must be an array`);
-          continue;
-        }
-
         for (const chunk of doc.chunks) {
-          if (!chunk || typeof chunk !== "object") {
+          if (!chunk || typeof chunk !== "object" || Array.isArray(chunk)) {
             errors.push(`Document ${doc.document_id}: invalid chunk entry`);
             continue;
           }
+
+          const tagsCheck = validateOptionalStringArray(chunk.tags, "tags");
+          if (!tagsCheck.ok) {
+            errors.push(`Chunk ${String(chunk.chunk_id ?? "(unknown)")}: ${tagsCheck.error}`);
+            continue;
+          }
+
+          const applicableCheck = validateOptionalStringArray(chunk.applicable_roles, "applicable_roles");
+          if (!applicableCheck.ok) {
+            errors.push(`Chunk ${String(chunk.chunk_id ?? "(unknown)")}: ${applicableCheck.error}`);
+            continue;
+          }
+
+          const excludedCheck = validateOptionalStringArray(chunk.excluded_roles, "excluded_roles");
+          if (!excludedCheck.ok) {
+            errors.push(`Chunk ${String(chunk.chunk_id ?? "(unknown)")}: ${excludedCheck.error}`);
+            continue;
+          }
+
           try {
             store.insertChunk({
               chunk_id: chunk.chunk_id,
               document_id: doc.document_id,
               content: chunk.content,
               content_type: chunk.content_type,
-              tags: JSON.stringify(chunk.tags || []),
-              applicable_roles: JSON.stringify(chunk.applicable_roles || []),
-              excluded_roles: JSON.stringify(chunk.excluded_roles || []),
+              tags: JSON.stringify(tagsCheck.values),
+              applicable_roles: JSON.stringify(applicableCheck.values),
+              excluded_roles: JSON.stringify(excludedCheck.values),
             });
             chunksIngested++;
           } catch (e) {

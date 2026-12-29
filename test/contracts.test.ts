@@ -136,8 +136,9 @@ describe("enum integrity", () => {
     expect(ENUMS.REJECTION_REASONS).toHaveLength(7);
   });
 
-  it("warning codes are exactly 6", () => {
-    expect(ENUMS.WARNING_CODES).toHaveLength(6);
+  it("warning codes are exactly 7", () => {
+    expect(ENUMS.WARNING_CODES).toHaveLength(7);
+    expect(ENUMS.WARNING_CODES).toContain("SEMANTIC_FALLBACK");
   });
 
   it("fallback states are exactly 6", () => {

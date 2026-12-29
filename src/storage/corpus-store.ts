@@ -44,40 +44,78 @@ export type EmbeddingBatchEntry = {
   model: string;
 };
 
-type ModelCacheBucket = {
-  list: NormalizedEmbeddingEntry[];
-  indexByChunkId: Map<string, number>;
+export type CorpusStoreOptions = {
+  /** SQLite busy timeout in milliseconds for concurrent lock retries (default 5000) */
+  busyTimeoutMs?: number;
+  /** Maximum byte budget for in-memory normalized embedding matrices across models (default 128 MiB) */
+  maxEmbeddingCacheBytes?: number;
 };
+
+/**
+ * Contiguous Structure-of-Arrays representation of L2-normalized unit vectors for one model.
+ */
+export type NormalizedVectorMatrix = {
+  chunkIds: string[];
+  /** Contiguous flat unit vectors of length capacity * dimensions */
+  data: Float32Array;
+  /** Primary vector dimensionality (0 if all cached vectors are empty/zero) */
+  dimensions: number;
+  /** Per-entry flag: 1 if zero/invalid, 0 if valid unit vector */
+  isZero: Uint8Array;
+  /** Fallback storage for rare entries whose dimension differs from primary dimensions */
+  irregularVectors: Map<number, Float32Array>;
+  indexByChunkId: Map<string, number>;
+  count: number;
+  capacity: number;
+  byteSize: number;
+};
+
+const ENTRY_OVERHEAD_BYTES = 64;
 
 // ── Store ───────────────────────────────────────────────────────────
 
 export class CorpusStore {
   private static readonly HYDRATE_BATCH_SIZE = 500;
+  private static readonly MAX_HYDRATE_STMT_CACHE = 16;
+  private static readonly DEFAULT_BUSY_TIMEOUT_MS = 5000;
+  private static readonly DEFAULT_MAX_EMBEDDING_CACHE_BYTES = 128 * 1024 * 1024;
 
   private db: Database.Database;
-  private normalizedCache = new Map<string, ModelCacheBucket>();
+  private maxEmbeddingCacheBytes: number;
+  private totalCacheBytes = 0;
+  private normalizedCache = new Map<string, NormalizedVectorMatrix>();
   private hydrateStmtCache = new Map<number, Database.Statement>();
 
   private stmtInsertDocument: Database.Statement;
-  private stmtGetDocument: Database.Statement;
+  private stmtGetChunkContent: Database.Statement;
   private stmtInsertChunk: Database.Statement;
-  private stmtGetChunk: Database.Statement;
   private stmtGetChunkWithDocument: Database.Statement;
   private stmtSearchFTS: Database.Statement;
   private stmtInsertEmbedding: Database.Statement;
+  private stmtDeleteEmbedding: Database.Statement;
   private stmtGetEmbedding: Database.Statement;
-  private stmtGetAllEmbeddings: Database.Statement;
   private stmtGetEmbeddingsByModel: Database.Statement;
+  private stmtCountEmbeddingsByModel: Database.Statement;
+  private stmtGetModelDimensions: Database.Statement;
   private stmtGetUnembeddedChunksAll: Database.Statement;
   private stmtGetUnembeddedChunksByModel: Database.Statement;
-  private stmtGetAllChunksWithDocuments: Database.Statement;
   private stmtChunkCount: Database.Statement;
   private stmtDocumentCount: Database.Statement;
 
-  constructor(dbPath: string = ":memory:") {
+  constructor(dbPath: string = ":memory:", options: CorpusStoreOptions = {}) {
     this.db = new Database(dbPath);
+    const busyTimeout =
+      options.busyTimeoutMs !== undefined && Number.isFinite(options.busyTimeoutMs)
+        ? Math.max(0, Math.floor(options.busyTimeoutMs))
+        : CorpusStore.DEFAULT_BUSY_TIMEOUT_MS;
+    this.maxEmbeddingCacheBytes =
+      options.maxEmbeddingCacheBytes !== undefined && Number.isFinite(options.maxEmbeddingCacheBytes)
+        ? Math.max(0, Math.floor(options.maxEmbeddingCacheBytes))
+        : CorpusStore.DEFAULT_MAX_EMBEDDING_CACHE_BYTES;
+
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
+    this.db.pragma(`busy_timeout = ${busyTimeout}`);
     this.init();
 
     // Compile all hot prepared statements once after schema initialization
@@ -93,8 +131,8 @@ export class CorpusStore {
         updated_at = excluded.updated_at
     `);
 
-    this.stmtGetDocument = this.db.prepare(
-      "SELECT * FROM documents WHERE document_id = ?",
+    this.stmtGetChunkContent = this.db.prepare(
+      "SELECT content FROM chunks WHERE chunk_id = ?",
     );
 
     this.stmtInsertChunk = this.db.prepare(`
@@ -108,10 +146,6 @@ export class CorpusStore {
         applicable_roles = excluded.applicable_roles,
         excluded_roles = excluded.excluded_roles
     `);
-
-    this.stmtGetChunk = this.db.prepare(
-      "SELECT * FROM chunks WHERE chunk_id = ?",
-    );
 
     this.stmtGetChunkWithDocument = this.db.prepare(`
       SELECT c.*, d.source_id, d.title, d.document_type, d.domain, d.trust_tier, d.updated_at
@@ -135,16 +169,24 @@ export class CorpusStore {
       VALUES (?, ?, ?, ?)
     `);
 
+    this.stmtDeleteEmbedding = this.db.prepare(
+      "DELETE FROM embeddings WHERE chunk_id = ?",
+    );
+
     this.stmtGetEmbedding = this.db.prepare(
       "SELECT vector, model, dimensions FROM embeddings WHERE chunk_id = ?",
     );
 
-    this.stmtGetAllEmbeddings = this.db.prepare(
-      "SELECT chunk_id, vector, model, dimensions FROM embeddings",
-    );
-
     this.stmtGetEmbeddingsByModel = this.db.prepare(
       "SELECT chunk_id, vector, model, dimensions FROM embeddings WHERE model = ?",
+    );
+
+    this.stmtCountEmbeddingsByModel = this.db.prepare(
+      "SELECT COUNT(*) as count FROM embeddings WHERE model = ?",
+    );
+
+    this.stmtGetModelDimensions = this.db.prepare(
+      "SELECT dimensions FROM embeddings WHERE model = ? AND dimensions > 0 LIMIT 1",
     );
 
     this.stmtGetUnembeddedChunksAll = this.db.prepare(`
@@ -161,93 +203,90 @@ export class CorpusStore {
       WHERE e.chunk_id IS NULL
     `);
 
-    this.stmtGetAllChunksWithDocuments = this.db.prepare(`
-      SELECT c.*, d.source_id, d.title, d.document_type, d.domain, d.trust_tier, d.updated_at
-      FROM chunks c JOIN documents d ON c.document_id = d.document_id
-    `);
-
     this.stmtChunkCount = this.db.prepare("SELECT COUNT(*) as count FROM chunks");
     this.stmtDocumentCount = this.db.prepare("SELECT COUNT(*) as count FROM documents");
   }
 
   private init(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS documents (
-        document_id TEXT PRIMARY KEY,
-        source_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        document_type TEXT NOT NULL,
-        domain TEXT NOT NULL,
-        trust_tier TEXT NOT NULL CHECK(trust_tier IN ('authoritative','preferred','general','untrusted')),
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS chunks (
-        chunk_id TEXT PRIMARY KEY,
-        document_id TEXT NOT NULL REFERENCES documents(document_id),
-        content TEXT NOT NULL,
-        content_type TEXT NOT NULL CHECK(content_type IN ('paragraph','table','list','code','excerpt')),
-        tags TEXT NOT NULL DEFAULT '[]',
-        applicable_roles TEXT NOT NULL DEFAULT '[]',
-        excluded_roles TEXT NOT NULL DEFAULT '[]'
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks(document_id);
-
-      CREATE TABLE IF NOT EXISTS embeddings (
-        chunk_id TEXT PRIMARY KEY REFERENCES chunks(chunk_id),
-        vector BLOB NOT NULL,
-        model TEXT NOT NULL,
-        dimensions INTEGER NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_embeddings_model ON embeddings(model);
-    `);
-
-    // Detect legacy standalone chunks_fts table and migrate to external-content FTS5 + triggers
-    const ftsRow = this.db
-      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts'")
-      .get() as { sql: string | null } | undefined;
-
-    const isLegacyFts =
-      ftsRow !== undefined &&
-      (typeof ftsRow.sql !== "string" || !/content\s*=\s*['"]?chunks['"]?/i.test(ftsRow.sql));
-
-    if (isLegacyFts) {
+    this.db.transaction(() => {
       this.db.exec(`
-        DROP TRIGGER IF EXISTS chunks_ai;
-        DROP TRIGGER IF EXISTS chunks_ad;
-        DROP TRIGGER IF EXISTS chunks_au;
-        DROP TABLE IF EXISTS chunks_fts;
+        CREATE TABLE IF NOT EXISTS documents (
+          document_id TEXT PRIMARY KEY,
+          source_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          document_type TEXT NOT NULL,
+          domain TEXT NOT NULL,
+          trust_tier TEXT NOT NULL CHECK(trust_tier IN ('authoritative','preferred','general','untrusted')),
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS chunks (
+          chunk_id TEXT PRIMARY KEY,
+          document_id TEXT NOT NULL REFERENCES documents(document_id),
+          content TEXT NOT NULL,
+          content_type TEXT NOT NULL CHECK(content_type IN ('paragraph','table','list','code','excerpt')),
+          tags TEXT NOT NULL DEFAULT '[]',
+          applicable_roles TEXT NOT NULL DEFAULT '[]',
+          excluded_roles TEXT NOT NULL DEFAULT '[]'
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks(document_id);
+
+        CREATE TABLE IF NOT EXISTS embeddings (
+          chunk_id TEXT PRIMARY KEY REFERENCES chunks(chunk_id),
+          vector BLOB NOT NULL,
+          model TEXT NOT NULL,
+          dimensions INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_embeddings_model ON embeddings(model);
       `);
-    }
 
-    this.db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-        content,
-        tags,
-        content='chunks',
-        content_rowid='rowid',
-        tokenize='porter unicode61'
-      );
+      // Detect legacy standalone chunks_fts table and migrate atomically inside this transaction
+      const ftsRow = this.db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts'")
+        .get() as { sql: string | null } | undefined;
 
-      CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
-        INSERT INTO chunks_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
-      END;
+      const isLegacyFts =
+        ftsRow !== undefined &&
+        (typeof ftsRow.sql !== "string" || !/content\s*=\s*['"]?chunks['"]?/i.test(ftsRow.sql));
 
-      CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-        INSERT INTO chunks_fts(chunks_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags);
-      END;
+      if (isLegacyFts) {
+        this.db.exec(`
+          DROP TRIGGER IF EXISTS chunks_ai;
+          DROP TRIGGER IF EXISTS chunks_ad;
+          DROP TRIGGER IF EXISTS chunks_au;
+          DROP TABLE IF EXISTS chunks_fts;
+        `);
+      }
 
-      CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
-        INSERT INTO chunks_fts(chunks_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags);
-        INSERT INTO chunks_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
-      END;
-    `);
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+          content,
+          tags,
+          content='chunks',
+          content_rowid='rowid',
+          tokenize='porter unicode61'
+        );
 
-    if (isLegacyFts) {
-      this.db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')");
-    }
+        CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+          INSERT INTO chunks_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+          INSERT INTO chunks_fts(chunks_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+          INSERT INTO chunks_fts(chunks_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags);
+          INSERT INTO chunks_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
+        END;
+      `);
+
+      if (isLegacyFts) {
+        this.db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')");
+      }
+    })();
   }
 
   // ── Transactions ────────────────────────────────────────────────
@@ -260,8 +299,9 @@ export class CorpusStore {
     try {
       return runTx();
     } catch (err) {
-      // Rollback may have reverted in-flight embedding writes; clear cache to stay consistent
+      // Rollback may have reverted in-flight writes; clear cache to stay consistent
       this.normalizedCache.clear();
+      this.totalCacheBytes = 0;
       throw err;
     }
   }
@@ -272,18 +312,29 @@ export class CorpusStore {
     this.stmtInsertDocument.run(doc);
   }
 
-  getDocument(documentId: string): DocumentRecord | undefined {
-    return this.stmtGetDocument.get(documentId) as DocumentRecord | undefined;
-  }
-
   // ── Chunk Operations ────────────────────────────────────────────
 
+  /**
+   * Insert or update a chunk. When an existing chunk's content changes,
+   * invalidates its obsolete embedding in SQLite and in-memory caches so
+   * getUnembeddedChunks schedules re-embedding. Idempotent re-ingests
+   * with identical content preserve existing embeddings.
+   */
   insertChunk(chunk: ChunkRecord): void {
-    this.stmtInsertChunk.run(chunk);
-  }
+    const apply = (): boolean => {
+      const existing = this.stmtGetChunkContent.get(chunk.chunk_id) as { content: string } | undefined;
+      this.stmtInsertChunk.run(chunk);
+      if (existing !== undefined && existing.content !== chunk.content) {
+        this.stmtDeleteEmbedding.run(chunk.chunk_id);
+        return true;
+      }
+      return false;
+    };
 
-  getChunk(chunkId: string): ChunkRecord | undefined {
-    return this.stmtGetChunk.get(chunkId) as ChunkRecord | undefined;
+    const contentChanged = this.db.inTransaction ? apply() : this.db.transaction(apply)();
+    if (contentChanged) {
+      this.removeChunkFromCache(chunk.chunk_id);
+    }
   }
 
   getChunkWithDocument(chunkId: string): ChunkWithDocument | undefined {
@@ -314,23 +365,45 @@ export class CorpusStore {
 
   private getHydrateStmt(count: number): Database.Statement {
     let stmt = this.hydrateStmtCache.get(count);
-    if (!stmt) {
-      const placeholders = Array.from({ length: count }, () => "?").join(", ");
-      stmt = this.db.prepare(`
-        SELECT c.*, d.source_id, d.title, d.document_type, d.domain, d.trust_tier, d.updated_at
-        FROM chunks c JOIN documents d ON c.document_id = d.document_id
-        WHERE c.chunk_id IN (${placeholders})
-      `);
+    if (stmt) {
+      // Refresh LRU position
+      this.hydrateStmtCache.delete(count);
       this.hydrateStmtCache.set(count, stmt);
+      return stmt;
     }
+
+    if (this.hydrateStmtCache.size >= CorpusStore.MAX_HYDRATE_STMT_CACHE) {
+      const oldestKey = this.hydrateStmtCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.hydrateStmtCache.delete(oldestKey);
+      }
+    }
+
+    const placeholders = Array.from({ length: count }, () => "?").join(", ");
+    stmt = this.db.prepare(`
+      SELECT c.*, d.source_id, d.title, d.document_type, d.domain, d.trust_tier, d.updated_at
+      FROM chunks c JOIN documents d ON c.document_id = d.document_id
+      WHERE c.chunk_id IN (${placeholders})
+    `);
+    this.hydrateStmtCache.set(count, stmt);
     return stmt;
   }
 
   // ── FTS Search ──────────────────────────────────────────────────
 
   /**
+   * Rebuild the external-content FTS5 index from the chunks table inside a transaction.
+   */
+  rebuildFTS(): void {
+    this.db.transaction(() => {
+      this.db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')");
+    })();
+  }
+
+  /**
    * BM25-ranked full-text search over chunk content and tags.
-   * Returns chunks joined with document metadata.
+   * Falls back to sanitized quoted tokens only on FTS5 query syntax errors;
+   * operational SQLite errors (e.g. SQLITE_BUSY, SQLITE_CORRUPT_VTAB, closed DB) propagate.
    */
   searchFTS(query: string, limit: number = 50): Array<ChunkWithDocument & { bm25_score: number }> {
     if (!query || !query.trim()) return [];
@@ -339,8 +412,11 @@ export class CorpusStore {
 
     try {
       return this.stmtSearchFTS.all(query, safeLimit) as Array<ChunkWithDocument & { bm25_score: number }>;
-    } catch {
-      // Fall back to sanitized quoted tokens if caller supplied invalid FTS5 syntax
+    } catch (err) {
+      if (!isFtsSyntaxError(err)) {
+        throw err;
+      }
+      // Fall back to sanitized quoted tokens when caller supplied invalid FTS5 syntax
       const tokens = query
         .replace(/[^\w\s-]/g, " ")
         .split(/\s+/)
@@ -350,7 +426,10 @@ export class CorpusStore {
       const sanitized = [...new Set(tokens)].map((t) => `"${t}"`).join(" OR ");
       try {
         return this.stmtSearchFTS.all(sanitized, safeLimit) as Array<ChunkWithDocument & { bm25_score: number }>;
-      } catch {
+      } catch (fallbackErr) {
+        if (!isFtsSyntaxError(fallbackErr)) {
+          throw fallbackErr;
+        }
         return [];
       }
     }
@@ -400,47 +479,124 @@ export class CorpusStore {
     };
   }
 
-  getAllEmbeddings(model?: string): Array<{ chunk_id: string; vector: Float32Array; model: string }> {
-    const rows = (
-      model !== undefined
-        ? this.stmtGetEmbeddingsByModel.all(model)
-        : this.stmtGetAllEmbeddings.all()
-    ) as Array<{ chunk_id: string; vector: Buffer; model: string; dimensions: number }>;
-    return rows.map((r) => ({
-      chunk_id: r.chunk_id,
-      vector: decodeFloat32(r.vector, r.dimensions),
-      model: r.model,
-    }));
+  /**
+   * Return the stored vector dimensionality for a model, if any positive-dimension embeddings exist.
+   */
+  getModelDimensions(model: string): number | undefined {
+    const cached = this.normalizedCache.get(model);
+    if (cached && cached.dimensions > 0) {
+      return cached.dimensions;
+    }
+    const row = this.stmtGetModelDimensions.get(model) as { dimensions: number } | undefined;
+    return row?.dimensions;
   }
 
   /**
-   * Lazily load and cache L2-normalized unit Float32Array embeddings for a specific model.
+   * Lazily stream and cache contiguous L2-normalized unit vectors for a specific model,
+   * enforcing the configured byte-budget LRU policy across models.
    */
-  getNormalizedEmbeddings(model: string): readonly NormalizedEmbeddingEntry[] {
-    let bucket = this.normalizedCache.get(model);
-    if (bucket) return bucket.list;
+  getNormalizedMatrix(model: string): NormalizedVectorMatrix {
+    const existing = this.normalizedCache.get(model);
+    if (existing) {
+      // Refresh LRU order
+      this.normalizedCache.delete(model);
+      this.normalizedCache.set(model, existing);
+      return existing;
+    }
 
-    const rows = this.stmtGetEmbeddingsByModel.all(model) as Array<{
+    const totalRows = (this.stmtCountEmbeddingsByModel.get(model) as { count: number }).count;
+    const capacity = Math.max(totalRows, 0);
+    const chunkIds: string[] = new Array(capacity);
+    const isZero = new Uint8Array(capacity);
+    const irregularVectors = new Map<number, Float32Array>();
+    const indexByChunkId = new Map<string, number>();
+
+    let dimensions = 0;
+    let data = new Float32Array(0);
+    let count = 0;
+
+    // Stream rows via iterate() so only one SQLite BLOB Buffer exists in memory at a time
+    const iter = this.stmtGetEmbeddingsByModel.iterate(model) as IterableIterator<{
       chunk_id: string;
       vector: Buffer;
       model: string;
       dimensions: number;
     }>;
 
-    const list: NormalizedEmbeddingEntry[] = new Array(rows.length);
-    const indexByChunkId = new Map<string, number>();
+    for (const row of iter) {
+      const idx = count++;
+      chunkIds[idx] = row.chunk_id;
+      indexByChunkId.set(row.chunk_id, idx);
 
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
       const decoded = decodeFloat32(row.vector, row.dimensions);
-      const { unit, isZero } = normalizeVector(decoded);
-      list[i] = { chunk_id: row.chunk_id, vector: unit, isZero };
-      indexByChunkId.set(row.chunk_id, i);
+      const { unit, isZero: zeroFlag } = normalizeVector(decoded);
+
+      if (zeroFlag) {
+        isZero[idx] = 1;
+        continue;
+      }
+
+      if (dimensions === 0) {
+        dimensions = unit.length;
+        data = new Float32Array(capacity * dimensions);
+      }
+
+      if (unit.length === dimensions) {
+        data.set(unit, idx * dimensions);
+      } else {
+        irregularVectors.set(idx, unit);
+      }
     }
 
-    bucket = { list, indexByChunkId };
-    this.normalizedCache.set(model, bucket);
-    return bucket.list;
+    if (count < capacity) {
+      chunkIds.length = count;
+    }
+
+    const matrix: NormalizedVectorMatrix = {
+      chunkIds,
+      data,
+      dimensions,
+      isZero,
+      irregularVectors,
+      indexByChunkId,
+      count,
+      capacity,
+      byteSize: 0,
+    };
+    matrix.byteSize = computeMatrixBytes(matrix);
+
+    if (this.maxEmbeddingCacheBytes > 0) {
+      this.normalizedCache.set(model, matrix);
+      this.totalCacheBytes += matrix.byteSize;
+      this.evictCacheIfNeeded(model);
+    }
+
+    return matrix;
+  }
+
+  /**
+   * Backward-compatible view over cached L2-normalized unit Float32Array embeddings for a model.
+   */
+  getNormalizedEmbeddings(model: string): readonly NormalizedEmbeddingEntry[] {
+    const matrix = this.getNormalizedMatrix(model);
+    const list: NormalizedEmbeddingEntry[] = new Array(matrix.count);
+    const dims = matrix.dimensions;
+    for (let i = 0; i < matrix.count; i++) {
+      const isZero = matrix.isZero[i] === 1;
+      let vector: Float32Array;
+      if (isZero) {
+        vector = new Float32Array(dims);
+      } else {
+        const irregular = matrix.irregularVectors.get(i);
+        if (irregular) {
+          vector = irregular;
+        } else {
+          vector = matrix.data.subarray(i * dims, (i + 1) * dims);
+        }
+      }
+      list[i] = { chunk_id: matrix.chunkIds[i], vector, isZero };
+    }
+    return list;
   }
 
   /**
@@ -454,42 +610,117 @@ export class CorpusStore {
     return this.stmtGetUnembeddedChunksAll.all() as Array<{ chunk_id: string; content: string }>;
   }
 
+  private removeChunkFromCache(chunkId: string, skipModel?: string): void {
+    for (const [cachedModel, matrix] of this.normalizedCache) {
+      if (cachedModel === skipModel) continue;
+      const existingIdx = matrix.indexByChunkId.get(chunkId);
+      if (existingIdx === undefined) continue;
+
+      const lastIdx = matrix.count - 1;
+      if (existingIdx !== lastIdx) {
+        const movedChunkId = matrix.chunkIds[lastIdx];
+        matrix.chunkIds[existingIdx] = movedChunkId;
+        matrix.isZero[existingIdx] = matrix.isZero[lastIdx];
+        matrix.indexByChunkId.set(movedChunkId, existingIdx);
+
+        const dims = matrix.dimensions;
+        if (dims > 0) {
+          matrix.data.copyWithin(existingIdx * dims, lastIdx * dims, (lastIdx + 1) * dims);
+        }
+
+        const movedIrregular = matrix.irregularVectors.get(lastIdx);
+        if (movedIrregular !== undefined) {
+          matrix.irregularVectors.set(existingIdx, movedIrregular);
+          matrix.irregularVectors.delete(lastIdx);
+        } else {
+          matrix.irregularVectors.delete(existingIdx);
+        }
+      } else {
+        matrix.irregularVectors.delete(existingIdx);
+      }
+
+      matrix.chunkIds.pop();
+      matrix.indexByChunkId.delete(chunkId);
+      matrix.count = lastIdx;
+      this.updateMatrixByteSize(matrix);
+    }
+  }
+
   private syncCacheOnWrite(chunkId: string, vector: Float32Array, model: string): void {
     // embeddings.chunk_id is PRIMARY KEY, so remove from any other cached model bucket
-    for (const [cachedModel, bucket] of this.normalizedCache) {
-      if (cachedModel === model) continue;
-      const existingIdx = bucket.indexByChunkId.get(chunkId);
-      if (existingIdx !== undefined) {
-        const lastIdx = bucket.list.length - 1;
-        if (existingIdx !== lastIdx) {
-          const moved = bucket.list[lastIdx];
-          bucket.list[existingIdx] = moved;
-          bucket.indexByChunkId.set(moved.chunk_id, existingIdx);
-        }
-        bucket.list.pop();
-        bucket.indexByChunkId.delete(chunkId);
+    this.removeChunkFromCache(chunkId, model);
+
+    const matrix = this.normalizedCache.get(model);
+    if (!matrix) return;
+
+    const { unit, isZero } = normalizeVector(vector);
+    let idx = matrix.indexByChunkId.get(chunkId);
+
+    if (idx === undefined) {
+      idx = matrix.count;
+      if (idx >= matrix.capacity) {
+        this.growMatrix(matrix, Math.max(8, matrix.capacity * 2));
+      }
+      matrix.chunkIds[idx] = chunkId;
+      matrix.indexByChunkId.set(chunkId, idx);
+      matrix.count = idx + 1;
+    }
+
+    if (isZero) {
+      matrix.isZero[idx] = 1;
+      matrix.irregularVectors.delete(idx);
+      if (matrix.dimensions > 0) {
+        matrix.data.fill(0, idx * matrix.dimensions, (idx + 1) * matrix.dimensions);
+      }
+    } else {
+      matrix.isZero[idx] = 0;
+      if (matrix.dimensions === 0) {
+        matrix.dimensions = unit.length;
+        matrix.data = new Float32Array(matrix.capacity * matrix.dimensions);
+      }
+      if (unit.length === matrix.dimensions) {
+        matrix.irregularVectors.delete(idx);
+        matrix.data.set(unit, idx * matrix.dimensions);
+      } else {
+        matrix.irregularVectors.set(idx, unit);
       }
     }
 
-    const bucket = this.normalizedCache.get(model);
-    if (!bucket) return;
+    this.updateMatrixByteSize(matrix);
+    this.evictCacheIfNeeded(model);
+  }
 
-    const { unit, isZero } = normalizeVector(vector);
-    const entry: NormalizedEmbeddingEntry = { chunk_id: chunkId, vector: unit, isZero };
-    const existingIdx = bucket.indexByChunkId.get(chunkId);
-    if (existingIdx !== undefined) {
-      bucket.list[existingIdx] = entry;
-    } else {
-      bucket.indexByChunkId.set(chunkId, bucket.list.length);
-      bucket.list.push(entry);
+  private growMatrix(matrix: NormalizedVectorMatrix, newCapacity: number): void {
+    const newIsZero = new Uint8Array(newCapacity);
+    newIsZero.set(matrix.isZero.subarray(0, matrix.count));
+    matrix.isZero = newIsZero;
+
+    if (matrix.dimensions > 0) {
+      const newData = new Float32Array(newCapacity * matrix.dimensions);
+      newData.set(matrix.data.subarray(0, matrix.count * matrix.dimensions));
+      matrix.data = newData;
+    }
+
+    matrix.capacity = newCapacity;
+  }
+
+  private updateMatrixByteSize(matrix: NormalizedVectorMatrix): void {
+    const nextBytes = computeMatrixBytes(matrix);
+    this.totalCacheBytes += nextBytes - matrix.byteSize;
+    matrix.byteSize = nextBytes;
+  }
+
+  private evictCacheIfNeeded(protectedModel: string): void {
+    if (this.totalCacheBytes <= this.maxEmbeddingCacheBytes) return;
+    for (const [cachedModel, matrix] of this.normalizedCache) {
+      if (this.totalCacheBytes <= this.maxEmbeddingCacheBytes) break;
+      if (cachedModel === protectedModel) continue;
+      this.normalizedCache.delete(cachedModel);
+      this.totalCacheBytes -= matrix.byteSize;
     }
   }
 
-  // ── Bulk Operations ─────────────────────────────────────────────
-
-  getAllChunksWithDocuments(): ChunkWithDocument[] {
-    return this.stmtGetAllChunksWithDocuments.all() as ChunkWithDocument[];
-  }
+  // ── Counts & Diagnostics ────────────────────────────────────────
 
   chunkCount(): number {
     return (this.stmtChunkCount.get() as { count: number }).count;
@@ -499,13 +730,39 @@ export class CorpusStore {
     return (this.stmtDocumentCount.get() as { count: number }).count;
   }
 
+  /** Number of cached prepared hydration statements (bounded for memory safety). */
+  getHydrateStmtCacheSize(): number {
+    return this.hydrateStmtCache.size;
+  }
+
+  /** Models currently resident in the normalized embedding LRU cache. */
+  getCachedEmbeddingModels(): string[] {
+    return [...this.normalizedCache.keys()];
+  }
+
   // ── Lifecycle ───────────────────────────────────────────────────
 
   close(): void {
     this.normalizedCache.clear();
+    this.totalCacheBytes = 0;
     this.hydrateStmtCache.clear();
     this.db.close();
   }
+}
+
+function computeMatrixBytes(matrix: NormalizedVectorMatrix): number {
+  let bytes = matrix.data.byteLength + matrix.isZero.byteLength + matrix.count * ENTRY_OVERHEAD_BYTES;
+  for (const vec of matrix.irregularVectors.values()) {
+    bytes += vec.byteLength;
+  }
+  return bytes;
+}
+
+function isFtsSyntaxError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { code?: unknown }).code;
+  if (code !== "SQLITE_ERROR") return false;
+  return /fts5|syntax error|unterminated string|no such column|malformed MATCH|unknown special query/i.test(err.message);
 }
 
 export function normalizeVector(v: Float32Array): { unit: Float32Array; isZero: boolean } {
@@ -533,7 +790,7 @@ export function normalizeVector(v: Float32Array): { unit: Float32Array; isZero: 
   return { unit, isZero: false };
 }
 
-function decodeFloat32(buf: Buffer, dimensions: number): Float32Array {
+export function decodeFloat32(buf: Buffer, dimensions: number): Float32Array {
   const safeDims = Math.max(0, Math.min(dimensions, Math.floor(buf.byteLength / 4)));
   if (buf.byteOffset % 4 === 0) {
     return new Float32Array(buf.buffer, buf.byteOffset, safeDims);

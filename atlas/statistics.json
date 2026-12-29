@@ -83,7 +83,7 @@
       "confidence": "low",
       "highWater": null,
       "name": "src",
-      "qualifyingSourceCommits": 0,
+      "qualifyingSourceCommits": 1,
       "rebaseline": null
     },
     {
@@ -99,7 +99,7 @@
       "confidence": "low",
       "highWater": null,
       "name": "test",
-      "qualifyingSourceCommits": 0,
+      "qualifyingSourceCommits": 2,
       "rebaseline": null
     }
   ],
@@ -107,9 +107,19 @@
     "definition": "commits is how many commits in the window touch the file, including merges and commits dropped from coupling. lines is added plus deleted in those commits.",
     "files": [
       {
-        "commits": 13,
-        "lines": 274,
+        "commits": 2,
+        "lines": 40,
+        "path": ".github/dependabot.yml"
+      },
+      {
+        "commits": 16,
+        "lines": 286,
         "path": ".github/workflows/ci.yml"
+      },
+      {
+        "commits": 1,
+        "lines": 8,
+        "path": ".github/workflows/pages.yml"
       },
       {
         "commits": 1,
@@ -117,8 +127,23 @@
         "path": ".github/workflows/scorecard.yml"
       },
       {
-        "commits": 9,
-        "lines": 255,
+        "commits": 1,
+        "lines": 38,
+        "path": "CONTRIBUTING.md"
+      },
+      {
+        "commits": 2,
+        "lines": 2,
+        "path": "README.md"
+      },
+      {
+        "commits": 1,
+        "lines": 2,
+        "path": "SECURITY.md"
+      },
+      {
+        "commits": 10,
+        "lines": 277,
         "path": "atlas/README.md"
       },
       {
@@ -127,18 +152,18 @@
         "path": "atlas/boundaries.yaml"
       },
       {
-        "commits": 9,
-        "lines": 698,
+        "commits": 10,
+        "lines": 763,
         "path": "atlas/page.json"
       },
       {
-        "commits": 9,
-        "lines": 1704,
+        "commits": 10,
+        "lines": 1799,
         "path": "atlas/statistics.json"
       },
       {
-        "commits": 9,
-        "lines": 3057,
+        "commits": 10,
+        "lines": 3323,
         "path": "atlas/structure.json"
       },
       {
@@ -147,13 +172,13 @@
         "path": "codecov.yml"
       },
       {
-        "commits": 4,
-        "lines": 4707,
+        "commits": 6,
+        "lines": 4754,
         "path": "package-lock.json"
       },
       {
-        "commits": 3,
-        "lines": 6,
+        "commits": 4,
+        "lines": 7,
         "path": "package.json"
       },
       {
@@ -162,14 +187,94 @@
         "path": "site/astro.config.mjs"
       },
       {
-        "commits": 4,
-        "lines": 8397,
+        "commits": 5,
+        "lines": 8533,
         "path": "site/package-lock.json"
+      },
+      {
+        "commits": 2,
+        "lines": 14,
+        "path": "site/package.json"
+      },
+      {
+        "commits": 1,
+        "lines": 48,
+        "path": "site/src/styles/starlight-custom.css"
+      },
+      {
+        "commits": 1,
+        "lines": 16,
+        "path": "src/index.ts"
+      },
+      {
+        "commits": 2,
+        "lines": 99,
+        "path": "src/ingest/ingest.ts"
+      },
+      {
+        "commits": 2,
+        "lines": 20,
+        "path": "src/retrieve/build-query.ts"
+      },
+      {
+        "commits": 1,
+        "lines": 33,
+        "path": "src/retrieve/bundle.ts"
+      },
+      {
+        "commits": 2,
+        "lines": 96,
+        "path": "src/retrieve/metadata-filter.ts"
+      },
+      {
+        "commits": 1,
+        "lines": 3,
+        "path": "src/retrieve/rerank.ts"
+      },
+      {
+        "commits": 2,
+        "lines": 68,
+        "path": "src/retrieve/retrieve.ts"
+      },
+      {
+        "commits": 2,
+        "lines": 256,
+        "path": "src/retrieve/semantic-search.ts"
+      },
+      {
+        "commits": 2,
+        "lines": 471,
+        "path": "src/storage/corpus-store.ts"
+      },
+      {
+        "commits": 2,
+        "lines": 237,
+        "path": "src/validate.ts"
+      },
+      {
+        "commits": 1,
+        "lines": 299,
+        "path": "test/fuzz.test.ts"
+      },
+      {
+        "commits": 1,
+        "lines": 507,
+        "path": "test/pipeline.test.ts"
+      },
+      {
+        "commits": 1,
+        "lines": 389,
+        "path": "test/semantic-search.test.ts"
+      },
+      {
+        "commits": 1,
+        "lines": 266,
+        "path": "test/site-a11y.test.ts"
       },
       {
         "commits": 1,
         "lines": 6,
-        "path": "site/package.json"
+        "path": "tsconfig.json"
       }
     ]
   },
@@ -177,9 +282,9 @@
     "level": "low",
     "reason": "fewer than 30 qualifying commits in the window, and fewer than 25 source files reach 10 revisions"
   },
-  "generatedAt": "2026-12-08T15:37:22.794Z",
+  "generatedAt": "2026-12-29T21:52:35.985Z",
   "generatedFrom": {
-    "commit": "2d6416f7669522c64117e8a90811d20fac87f43c"
+    "commit": "fca52d1c56e79781adf8b7f3af67f5854c6ac1a4"
   },
   "packageImports": {
     "filesWithLeftOutImports": 0,
@@ -193,30 +298,30 @@
     {
       "a": ".github/workflows/ci.yml",
       "b": "atlas/README.md",
-      "either": 9,
+      "either": 11,
       "shared": 6,
-      "strength": 0.666667
+      "strength": 0.545455
     },
     {
       "a": ".github/workflows/ci.yml",
       "b": "atlas/page.json",
-      "either": 9,
+      "either": 11,
       "shared": 6,
-      "strength": 0.666667
+      "strength": 0.545455
     },
     {
       "a": ".github/workflows/ci.yml",
       "b": "atlas/statistics.json",
-      "either": 9,
+      "either": 11,
       "shared": 6,
-      "strength": 0.666667
+      "strength": 0.545455
     },
     {
       "a": ".github/workflows/ci.yml",
       "b": "atlas/structure.json",
-      "either": 9,
+      "either": 11,
       "shared": 6,
-      "strength": 0.666667
+      "strength": 0.545455
     },
     {
       "a": "atlas/README.md",
@@ -262,7 +367,7 @@
     }
   ],
   "parameters": {
-    "appliedChangesetLimit": 16.5,
+    "appliedChangesetLimit": 17.5,
     "changeset": 50,
     "changesetFraction": 0.25,
     "cohesionDrop": 0.2,
@@ -271,16 +376,16 @@
     "floor": "fallen",
     "floorHeld": false,
     "floorTrigger": "both",
-    "headDate": "2026-12-07T09:45:04-05:00",
-    "inScopeFiles": 66,
+    "headDate": "2026-12-29T14:27:30-05:00",
+    "inScopeFiles": 70,
     "pinnedStart": null,
     "priorFloor": "fallen",
-    "qualifyingCommits": 14,
+    "qualifyingCommits": 17,
     "qualifyingMinimum": 30,
     "revisions": 5,
     "shared": 10,
     "sharedFloorUsed": 3,
-    "since": "2026-06-10T14:45:04.000Z",
+    "since": "2026-07-02T19:27:30.000Z",
     "sourceExtensions": [
       ".js",
       ".mjs",

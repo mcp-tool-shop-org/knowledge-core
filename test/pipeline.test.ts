@@ -1,13 +1,15 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import { resolve, join } from "node:path";
-import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
-import { CorpusStore } from "../src/storage/corpus-store.js";
-import { ingestCorpusData } from "../src/ingest/ingest.js";
+import { CorpusStore, decodeFloat32 } from "../src/storage/corpus-store.js";
+import { ingestCorpusData, ingestFixtureCorpus } from "../src/ingest/ingest.js";
 import { retrieve } from "../src/retrieve/retrieve.js";
+import { buildQuery } from "../src/retrieve/build-query.js";
 import { metadataFilter, matchesPattern } from "../src/retrieve/metadata-filter.js";
-import { validateBundle, validateOverlay } from "../src/validate.js";
+import { assembleBundle } from "../src/retrieve/bundle.js";
+import { validateBundle, validateOverlay, parseStrictStringArray } from "../src/validate.js";
 import type { RoleOverlay, RetrievalBundle } from "../src/types.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -699,20 +701,30 @@ describe("batched ingestion & external-content FTS5 (913379c4)", () => {
       expect(first.documents_ingested).toBe(1);
       expect(first.chunks_ingested).toBe(1);
 
-      // Attach an embedding referencing chunk-1
+      // Attach an embedding referencing chunk-1 and prime normalized cache
       diskStore.insertEmbedding("chunk-1", new Float32Array([0.5, 0.5]), "nomic-embed-text");
+      expect(diskStore.getNormalizedEmbeddings("nomic-embed-text")).toHaveLength(1);
+      expect(diskStore.getUnembeddedChunks("nomic-embed-text")).toHaveLength(0);
 
-      // Re-ingest updated document + chunk content — must upsert without FK failure or FTS duplicates
+      // Idempotent re-ingest (identical chunk content, updated doc title) MUST preserve existing embedding
       corpus.documents[0].title = "Updated Title";
+      const idempotent = ingestCorpusData(diskStore, corpus);
+      expect(idempotent.errors).toHaveLength(0);
+      const preservedEmb = diskStore.getEmbedding("chunk-1");
+      expect(preservedEmb).toBeDefined();
+      expect(Array.from(preservedEmb!.vector)).toEqual([0.5, 0.5]);
+      expect(diskStore.getUnembeddedChunks("nomic-embed-text")).toHaveLength(0);
+
+      // Content rewrite MUST invalidate stale embedding in SQLite and memory cache while keeping FTS5 duplicate-free
       corpus.documents[0].chunks[0].content = "Updated beta keyword for FTS indexing.";
       corpus.documents[0].chunks[0].tags = ["beta"];
       const second = ingestCorpusData(diskStore, corpus);
       expect(second.errors).toHaveLength(0);
 
-      // Embedding survived re-ingest (FK preserved)
-      const emb = diskStore.getEmbedding("chunk-1");
-      expect(emb).toBeDefined();
-      expect(Array.from(emb!.vector)).toEqual([0.5, 0.5]);
+      // Stale embedding evicted and chunk queued for re-embedding
+      expect(diskStore.getEmbedding("chunk-1")).toBeUndefined();
+      expect(diskStore.getNormalizedEmbeddings("nomic-embed-text")).toHaveLength(0);
+      expect(diskStore.getUnembeddedChunks("nomic-embed-text").map((c) => c.chunk_id)).toEqual(["chunk-1"]);
 
       // Old keyword removed from FTS5, new keyword appears exactly once (zero duplicates)
       expect(diskStore.searchFTS("alpha")).toHaveLength(0);
@@ -858,6 +870,469 @@ describe("batched ingestion & external-content FTS5 (913379c4)", () => {
     } finally {
       migratedStore.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ── Role Metadata Fail-Closed Validation & Ingest Hardening (00e40234) ──
+
+describe("role metadata fail-closed validation & ingest hardening (00e40234)", () => {
+  it("ingestFixtureCorpus loads valid JSON fixtures and returns structured errors on missing/corrupt files", () => {
+    const localStore = new CorpusStore(":memory:");
+    const dir = mkdtempSync(join(tmpdir(), "kc-fixture-ingest-"));
+    try {
+      const okRes = ingestFixtureCorpus(localStore, CORPUS_PATH);
+      expect(okRes.errors).toHaveLength(0);
+      expect(okRes.documents_ingested).toBeGreaterThan(15);
+      expect(okRes.chunks_ingested).toBeGreaterThan(20);
+
+      const missingRes = ingestFixtureCorpus(localStore, join(dir, "does-not-exist.json"));
+      expect(missingRes.documents_ingested).toBe(0);
+      expect(missingRes.chunks_ingested).toBe(0);
+      expect(missingRes.errors).toHaveLength(1);
+      expect(missingRes.errors[0]).toMatch(/Failed to read corpus file/);
+
+      const badJsonPath = join(dir, "corrupt.json");
+      writeFileSync(badJsonPath, "{not valid json", "utf-8");
+      const badJsonRes = ingestFixtureCorpus(localStore, badJsonPath);
+      expect(badJsonRes.documents_ingested).toBe(0);
+      expect(badJsonRes.chunks_ingested).toBe(0);
+      expect(badJsonRes.errors).toHaveLength(1);
+      expect(badJsonRes.errors[0]).toMatch(/Failed to parse corpus JSON/);
+    } finally {
+      localStore.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects non-array chunks without leaving orphan documents and rejects malformed role/tag fields", () => {
+    const localStore = new CorpusStore(":memory:");
+    try {
+      const res = ingestCorpusData(localStore, {
+        version: "1.0",
+        description: "malformed role metadata",
+        documents: [
+          null as any,
+          {
+            document_id: "orphan-doc",
+            source_id: "src",
+            title: "Missing Chunks Array",
+            document_type: "guide",
+            domain: "security",
+            trust_tier: "authoritative",
+            updated_at: "2026-01-01T00:00:00Z",
+            chunks: "not-an-array" as any,
+          },
+          {
+            document_id: "mixed-doc",
+            source_id: "src",
+            title: "Mixed Chunks",
+            document_type: "guide",
+            domain: "security",
+            trust_tier: "authoritative",
+            updated_at: "2026-01-01T00:00:00Z",
+            chunks: [
+              null as any,
+              {
+                chunk_id: "bad-applicable-scalar",
+                content: "Scalar applicable_roles must be rejected",
+                content_type: "paragraph",
+                tags: ["sec"],
+                applicable_roles: "security-reviewer" as any,
+              },
+              {
+                chunk_id: "bad-excluded-mixed",
+                content: "Mixed excluded_roles must be rejected",
+                content_type: "paragraph",
+                tags: ["sec"],
+                excluded_roles: ["contractor", 42] as any,
+              },
+              {
+                chunk_id: "bad-tags-blank",
+                content: "Blank tag element must be rejected",
+                content_type: "paragraph",
+                tags: ["valid", "   "],
+              },
+              {
+                chunk_id: "bad-tags-scalar",
+                content: "Scalar tags must be rejected",
+                content_type: "paragraph",
+                tags: "security" as any,
+              },
+              {
+                chunk_id: "valid-chunk",
+                content: "Valid chunk survives sibling errors",
+                content_type: "paragraph",
+                tags: ["sec"],
+                applicable_roles: ["security-reviewer"],
+              },
+            ],
+          },
+        ],
+      });
+
+      // Only mixed-doc was inserted (orphan-doc was rejected BEFORE insertDocument)
+      expect(res.documents_ingested).toBe(1);
+      expect(res.chunks_ingested).toBe(1);
+      expect(localStore.documentCount()).toBe(1);
+      expect(localStore.chunkCount()).toBe(1);
+      expect(res.errors.length).toBe(7);
+      expect(res.errors.some((e) => e.includes("orphan-doc") && e.includes("chunks must be an array"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("bad-applicable-scalar") && e.includes("applicable_roles"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("bad-excluded-mixed") && e.includes("excluded_roles"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("bad-tags-blank") && e.includes("tags"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("bad-tags-scalar") && e.includes("tags"))).toBe(true);
+    } finally {
+      localStore.close();
+    }
+  });
+
+  it("metadataFilter fails closed with role_mismatch on corrupt role JSON stored directly in SQLite", async () => {
+    const localStore = new CorpusStore(":memory:");
+    try {
+      localStore.insertDocument({
+        document_id: "legacy-doc",
+        source_id: "shared-docs",
+        title: "Legacy Role Metadata",
+        document_type: "guide",
+        domain: "security",
+        trust_tier: "authoritative",
+        updated_at: "2026-02-01T00:00:00Z",
+      });
+      localStore.insertChunk({
+        chunk_id: "corrupt-applicable",
+        document_id: "legacy-doc",
+        content: "Confidential secret token protocol with scalar applicable_roles.",
+        content_type: "paragraph",
+        tags: "[]",
+        applicable_roles: '"admin"',
+        excluded_roles: "[]",
+      });
+      localStore.insertChunk({
+        chunk_id: "corrupt-excluded",
+        document_id: "legacy-doc",
+        content: "Confidential secret token protocol with invalid JSON excluded_roles.",
+        content_type: "paragraph",
+        tags: "[]",
+        applicable_roles: "[]",
+        excluded_roles: "{bad",
+      });
+      localStore.insertChunk({
+        chunk_id: "healthy-shared",
+        document_id: "legacy-doc",
+        content: "Public secret token protocol safe for all roles.",
+        content_type: "paragraph",
+        tags: "[]",
+        applicable_roles: "[]",
+        excluded_roles: "[]",
+      });
+
+      const bundle = await retrieve({
+        store: localStore,
+        roleId: "contractor",
+        taskText: "secret token protocol",
+        overlay: null,
+        lexicalOnly: true,
+      });
+
+      expect(bundle.selected.map((c) => c.chunk_id)).toEqual(["healthy-shared"]);
+      expect(bundle.rejected).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            chunk_id: "corrupt-applicable",
+            reason: "role_mismatch",
+            notes: expect.stringContaining("applicable_roles"),
+          }),
+          expect.objectContaining({
+            chunk_id: "corrupt-excluded",
+            reason: "role_mismatch",
+            notes: expect.stringContaining("excluded_roles"),
+          }),
+        ]),
+      );
+
+      expect(parseStrictStringArray("[]")).toEqual({ valid: true, values: [] });
+      expect(parseStrictStringArray('["a","b"]')).toEqual({ valid: true, values: ["a", "b"] });
+      expect(parseStrictStringArray('"admin"').valid).toBe(false);
+      expect(parseStrictStringArray("{bad").valid).toBe(false);
+      expect(parseStrictStringArray('["ok","  "]').valid).toBe(false);
+      expect(parseStrictStringArray(undefined).valid).toBe(false);
+    } finally {
+      localStore.close();
+    }
+  });
+});
+
+// ── SQLite Storage Hardening & LRU Cache (491200e5, aaae57fc, 40c29bcd) ──
+
+describe("SQLite storage hardening, FTS5 recovery, and cache bounds", () => {
+  it("configures PRAGMA busy_timeout with 5000ms default and honors custom override", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kc-busy-timeout-"));
+    const dbPath = join(dir, "busy.sqlite");
+    const defaultStore = new CorpusStore(dbPath);
+    const customStore = new CorpusStore(":memory:", { busyTimeoutMs: 1234 });
+    try {
+      // Verify via internal db handle on a fresh connection / custom instance
+      const defaultTimeout = (defaultStore as any).db.pragma("busy_timeout", { simple: true });
+      const customTimeout = (customStore as any).db.pragma("busy_timeout", { simple: true });
+      expect(defaultTimeout).toBe(5000);
+      expect(customTimeout).toBe(1234);
+    } finally {
+      defaultStore.close();
+      customStore.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("searchFTS falls back on FTS5 syntax errors but propagates operational SQLite errors, and rebuildFTS restores index", () => {
+    const localStore = new CorpusStore(":memory:");
+    localStore.insertDocument({
+      document_id: "d1",
+      source_id: "s1",
+      title: "FTS Test",
+      document_type: "guide",
+      domain: "security",
+      trust_tier: "authoritative",
+      updated_at: "2026-01-01T00:00:00Z",
+    });
+    localStore.insertChunk({
+      chunk_id: "c1",
+      document_id: "d1",
+      content: "Resilient authentication recovery procedure.",
+      content_type: "paragraph",
+      tags: '["auth"]',
+      applicable_roles: "[]",
+      excluded_roles: "[]",
+    });
+
+    // Malformed FTS5 syntax falls back cleanly to sanitized tokens
+    expect(localStore.searchFTS('((( "recovery')).toHaveLength(1);
+    expect(localStore.searchFTS("unknown_col:recovery")).toHaveLength(1);
+
+    // Manually corrupt FTS5 index by deleting entries from chunks_fts, then recover via rebuildFTS()
+    (localStore as any).db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all')");
+    expect(localStore.searchFTS("recovery")).toHaveLength(0);
+    localStore.rebuildFTS();
+    expect(localStore.searchFTS("recovery")).toHaveLength(1);
+
+    // Operational error (closed database) must throw instead of returning []
+    localStore.close();
+    expect(() => localStore.searchFTS("recovery")).toThrow();
+  });
+
+  it("clears normalizedCache on transaction rollback and decodes unaligned Float32 buffers accurately", () => {
+    const localStore = new CorpusStore(":memory:");
+    try {
+      localStore.insertDocument({
+        document_id: "d1",
+        source_id: "s1",
+        title: "Tx Rollback",
+        document_type: "guide",
+        domain: "security",
+        trust_tier: "general",
+        updated_at: "2026-01-01T00:00:00Z",
+      });
+      localStore.insertChunk({
+        chunk_id: "c1",
+        document_id: "d1",
+        content: "Chunk 1",
+        content_type: "paragraph",
+        tags: "[]",
+        applicable_roles: "[]",
+        excluded_roles: "[]",
+      });
+      localStore.insertChunk({
+        chunk_id: "c2",
+        document_id: "d1",
+        content: "Chunk 2",
+        content_type: "paragraph",
+        tags: "[]",
+        applicable_roles: "[]",
+        excluded_roles: "[]",
+      });
+      localStore.insertEmbedding("c1", new Float32Array([1, 0]), "m1");
+      // Prime cache
+      expect(localStore.getNormalizedEmbeddings("m1")).toHaveLength(1);
+
+      expect(() =>
+        localStore.transaction(() => {
+          localStore.insertEmbedding("c2", new Float32Array([0, 1]), "m1");
+          throw new Error("Simulated transaction abort");
+        }),
+      ).toThrow("Simulated transaction abort");
+
+      // Rolled-back c2 embedding must NOT persist in SQLite or normalizedCache
+      expect(localStore.getEmbedding("c2")).toBeUndefined();
+      expect(localStore.getNormalizedEmbeddings("m1").map((e) => e.chunk_id)).toEqual(["c1"]);
+
+      // Unaligned Buffer decodeFloat32 (byteOffset % 4 !== 0)
+      const floats = new Float32Array([1.5, -2.25, 3.75]);
+      const rawBytes = new Uint8Array(floats.buffer, floats.byteOffset, floats.byteLength);
+      const padded = Buffer.alloc(rawBytes.byteLength + 3);
+      padded.set(rawBytes, 1);
+      const unaligned = padded.subarray(1, 1 + rawBytes.byteLength);
+      expect(unaligned.byteOffset % 4).toBe(1);
+      expect(Array.from(decodeFloat32(unaligned, 3))).toEqual([1.5, -2.25, 3.75]);
+    } finally {
+      localStore.close();
+    }
+  });
+
+  it("evicts LRU embedding model buckets when maxEmbeddingCacheBytes budget is exceeded", () => {
+    // Budget tight enough for 1 model (~100 bytes), forcing eviction of LRU model when a second loads
+    const localStore = new CorpusStore(":memory:", { maxEmbeddingCacheBytes: 120 });
+    try {
+      localStore.insertDocument({
+        document_id: "d1",
+        source_id: "s1",
+        title: "LRU",
+        document_type: "guide",
+        domain: "security",
+        trust_tier: "general",
+        updated_at: "2026-01-01T00:00:00Z",
+      });
+      localStore.insertChunk({
+        chunk_id: "c1",
+        document_id: "d1",
+        content: "One",
+        content_type: "paragraph",
+        tags: "[]",
+        applicable_roles: "[]",
+        excluded_roles: "[]",
+      });
+      localStore.insertChunk({
+        chunk_id: "c2",
+        document_id: "d1",
+        content: "Two",
+        content_type: "paragraph",
+        tags: "[]",
+        applicable_roles: "[]",
+        excluded_roles: "[]",
+      });
+      localStore.insertEmbedding("c1", new Float32Array([1, 0, 0, 0]), "model-old");
+      localStore.insertEmbedding("c2", new Float32Array([0, 1, 0, 0]), "model-new");
+
+      expect(localStore.getNormalizedMatrix("model-old").count).toBe(1);
+      expect(localStore.getCachedEmbeddingModels()).toEqual(["model-old"]);
+
+      expect(localStore.getNormalizedMatrix("model-new").count).toBe(1);
+      // model-old evicted to stay within budget
+      expect(localStore.getCachedEmbeddingModels()).toEqual(["model-new"]);
+
+      // Reloading model-old streams cleanly from SQLite
+      expect(localStore.getNormalizedMatrix("model-old").count).toBe(1);
+    } finally {
+      localStore.close();
+    }
+  });
+
+  it("populates applied_filters, computes accurate staleness diagnostics, and bounds hydrateStmtCache (40c29bcd)", () => {
+    const secOverlay = overlays.get("security-reviewer")!;
+    const withRules = structuredClone(secOverlay);
+    withRules.source_policy.allowed_sources = [{ pattern: "owasp", reason: "verified" }];
+
+    const q = buildQuery("sql injection", withRules);
+    expect(q.metadata_filters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ field: "source", op: "not_in" }),
+        expect.objectContaining({ field: "source", op: "in", value: ["owasp"] }),
+      ]),
+    );
+    expect(buildQuery("sql injection", null).metadata_filters).toEqual([]);
+
+    // Pool-wide penalized staleCount must NOT be misreported as dropped_stale_count or fire STALE_DOMINANT on fresh selected chunks
+    const freshBundle = assembleBundle({
+      roleId: "security-reviewer",
+      query: q,
+      taskText: "sql injection",
+      ranked: [
+        {
+          chunk_id: "fresh-1",
+          document_id: "d1",
+          source_id: "owasp-guide",
+          title: "Fresh OWASP",
+          document_type: "guide",
+          domain: "security",
+          trust_tier: "authoritative",
+          updated_at: new Date().toISOString(),
+          content: "Fresh security guidance.",
+          content_type: "paragraph",
+          tags: "[]",
+          applicable_roles: "[]",
+          excluded_roles: "[]",
+          lexical_score: 1,
+          semantic_score: 0,
+          sources: ["lexical"],
+          metadata_score: 1,
+          overlay_hits: ["boost:trust-tier(authoritative×1.4)"],
+          rerank_score: 0.2,
+          final_score: 0.8,
+          reasons_selected: [],
+          diversity_adjustment: 0,
+        },
+      ],
+      rejected: [],
+      overlay: withRules,
+      forbiddenHits: 0,
+      staleCount: 5, // pool-wide penalized stale candidates
+      candidatePoolSize: 6,
+      dedupedCount: 0,
+      latencyMs: 1,
+    });
+    expect(freshBundle.diagnostics.dropped_stale_count).toBe(0);
+    expect(freshBundle.warnings.some((w) => w.code === "STALE_DOMINANT")).toBe(false);
+    expect(freshBundle.query.applied_filters.length).toBe(2);
+
+    // Empty selected list must NOT fire STALE_DOMINANT
+    const emptyBundle = assembleBundle({
+      roleId: "security-reviewer",
+      query: q,
+      taskText: "sql injection",
+      ranked: [],
+      rejected: [{ chunk_id: "old-1", reason: "stale" }],
+      overlay: withRules,
+      forbiddenHits: 0,
+      staleCount: 1,
+      candidatePoolSize: 1,
+      dedupedCount: 0,
+      latencyMs: 1,
+    });
+    expect(emptyBundle.diagnostics.dropped_stale_count).toBe(1);
+    expect(emptyBundle.warnings.some((w) => w.code === "STALE_DOMINANT")).toBe(false);
+
+    // hydrateStmtCache stays bounded at <= 16 across >20 distinct batch sizes
+    const localStore = new CorpusStore(":memory:");
+    try {
+      localStore.insertDocument({
+        document_id: "d1",
+        source_id: "s1",
+        title: "Hydrate Cap",
+        document_type: "guide",
+        domain: "security",
+        trust_tier: "general",
+        updated_at: "2026-01-01T00:00:00Z",
+      });
+      const ids: string[] = [];
+      for (let i = 0; i < 25; i++) {
+        const id = `c-${i}`;
+        ids.push(id);
+        localStore.insertChunk({
+          chunk_id: id,
+          document_id: "d1",
+          content: `Chunk ${i}`,
+          content_type: "paragraph",
+          tags: "[]",
+          applicable_roles: "[]",
+          excluded_roles: "[]",
+        });
+      }
+      for (let size = 1; size <= 25; size++) {
+        const res = localStore.getChunksWithDocuments(ids.slice(0, size));
+        expect(res.size).toBe(size);
+      }
+      expect(localStore.getHydrateStmtCacheSize()).toBeLessThanOrEqual(16);
+    } finally {
+      localStore.close();
     }
   });
 });
