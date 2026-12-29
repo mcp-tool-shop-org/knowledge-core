@@ -23,24 +23,57 @@ export type RerankResult = {
   strategy: string;
 };
 
+export type RerankOptions = {
+  /**
+   * When false (e.g. semantic search degraded to lexical fallback),
+   * proportionally redistributes semantic_weight across lexical, metadata,
+   * and rerank weights so active weights retain the full 0-1 scale.
+   * Defaults to true.
+   */
+  semanticAvailable?: boolean;
+};
+
 /**
  * Rerank candidates using overlay weights and source diversity pressure.
  */
 export function rerank(
   candidates: FilteredCandidate[],
   overlay: RoleOverlay | null,
+  options?: RerankOptions,
 ): RerankResult {
   if (candidates.length === 0) {
     return { ranked: [], strategy: overlay ? "overlay-weighted" : "default-weighted" };
   }
 
   // Weights from overlay or defaults
-  const w = overlay?.retrieval_policy ?? {
+  const baseWeights = overlay?.retrieval_policy ?? {
     lexical_weight: 0.3,
     semantic_weight: 0.3,
     metadata_weight: 0.2,
     rerank_weight: 0.2,
   };
+
+  const semanticAvailable = options?.semanticAvailable ?? true;
+  let w = {
+    lexical_weight: baseWeights.lexical_weight,
+    semantic_weight: baseWeights.semantic_weight,
+    metadata_weight: baseWeights.metadata_weight,
+    rerank_weight: baseWeights.rerank_weight,
+  };
+
+  if (!semanticAvailable && w.semantic_weight > 0) {
+    const remainingWeight = w.lexical_weight + w.metadata_weight + w.rerank_weight;
+    if (remainingWeight > 0) {
+      const totalWeight = remainingWeight + w.semantic_weight;
+      const scale = totalWeight / remainingWeight;
+      w = {
+        lexical_weight: w.lexical_weight * scale,
+        semantic_weight: 0,
+        metadata_weight: w.metadata_weight * scale,
+        rerank_weight: w.rerank_weight * scale,
+      };
+    }
+  }
 
   // ── Score each candidate ──────────────────────────────────────
   const scored: RankedCandidate[] = candidates.map((c) => {

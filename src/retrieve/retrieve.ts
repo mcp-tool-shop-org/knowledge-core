@@ -13,7 +13,8 @@ import { validateOverlay } from "../validate.js";
 import { buildQuery } from "./build-query.js";
 import { lexicalSearch } from "./lexical-search.js";
 import {
-  generateEmbedding,
+  generateEmbeddingDetailed,
+  resolveOllamaEmbedUrl,
   semanticSearchWithVector,
   type SemanticCandidate,
 } from "./semantic-search.js";
@@ -32,10 +33,18 @@ export type RetrieveOptions = {
   lexicalOnly?: boolean;
   /** Ollama model for embeddings */
   embeddingModel?: string;
-  /** Ollama URL */
+  /** Ollama URL (loopback-only by default) */
   ollamaUrl?: string;
+  /** Opt in to non-loopback Ollama URLs (default false) */
+  allowRemoteOllama?: boolean;
   /** Timeout in milliseconds for Ollama embedding requests (default 3000) */
   embeddingTimeoutMs?: number;
+  /**
+   * Behavior when semantic search is requested (lexicalOnly !== true) and fails:
+   * - "fallback" (default): degrade to lexical-only with SEMANTIC_FALLBACK warning and renormalized weights
+   * - "strict": throw an error describing the embedding failure
+   */
+  semanticFailurePolicy?: "fallback" | "strict";
 };
 
 /**
@@ -66,31 +75,47 @@ export async function retrieve(options: RetrieveOptions): Promise<RetrievalBundl
     }
   }
 
+  // Validate Ollama URL synchronously before starting I/O or SQLite queries
+  if (!options.lexicalOnly && options.ollamaUrl !== undefined) {
+    resolveOllamaEmbedUrl(options.ollamaUrl, options.allowRemoteOllama);
+  }
+
   // 1. Build query
   const query = buildQuery(taskText, overlay, packetContextSummary);
 
   // 2. Candidate generation (overlap Ollama HTTP RTT with synchronous FTS5)
   const queryEmbeddingPromise = !options.lexicalOnly
-    ? generateEmbedding(
+    ? generateEmbeddingDetailed(
         query.semantic_text,
         options.embeddingModel,
         options.ollamaUrl,
         options.embeddingTimeoutMs,
+        options.allowRemoteOllama,
       )
     : null;
 
   const lexicalResults = lexicalSearch(store, query.lexical_fts_query);
 
   let semanticResults: SemanticCandidate[] = [];
+  let semanticDegraded = false;
+  let semanticFallbackReason: string | undefined;
+
   if (queryEmbeddingPromise) {
-    const queryVec = await queryEmbeddingPromise;
-    if (queryVec) {
+    const embedResult = await queryEmbeddingPromise;
+    if (embedResult.value) {
       semanticResults = semanticSearchWithVector(
         store,
-        queryVec,
+        embedResult.value,
         50,
         options.embeddingModel,
       );
+    } else {
+      const reason = embedResult.failureReason ?? "network_error";
+      if (options.semanticFailurePolicy === "strict") {
+        throw new Error(`Semantic search failed (${reason})`);
+      }
+      semanticDegraded = true;
+      semanticFallbackReason = reason;
     }
   }
 
@@ -100,8 +125,10 @@ export async function retrieve(options: RetrieveOptions): Promise<RetrievalBundl
   // 4. Metadata filter (overlay governance + unconditional role boundary enforcement)
   const filterResult = metadataFilter(merged, overlay, trimmedRoleId);
 
-  // 5. Rerank
-  const { ranked } = rerank(filterResult.passed, overlay);
+  // 5. Rerank (renormalize weights when semantic lane degraded)
+  const { ranked } = rerank(filterResult.passed, overlay, {
+    semanticAvailable: !semanticDegraded,
+  });
 
   // 6. Assemble bundle
   const latencyMs = Math.round(performance.now() - startMs);
@@ -119,5 +146,7 @@ export async function retrieve(options: RetrieveOptions): Promise<RetrievalBundl
     candidatePoolSize: merged.length,
     dedupedCount: deduped_count,
     latencyMs,
+    semanticDegraded,
+    semanticFallbackReason,
   });
 }

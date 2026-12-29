@@ -15,9 +15,12 @@
     "build": "tsc",
     "test": "vitest run",
     "test:watch": "vitest",
-    "verify": "vitest run && tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint --max-warnings 0 src/ test/",
+    "verify": "npm run lint && npm run typecheck && npm test",
     "check": "tsc --noEmit",
-    "clean": "rm -rf dist"
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "prepublishOnly": "npm run clean && npm run build && npm run verify"
   },
   "author": "mcp-tool-shop",
   "license": "MIT",
@@ -33,7 +36,7 @@
     "url": "https://github.com/mcp-tool-shop-org/knowledge-core.git"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "files": [
     "dist",
@@ -42,10 +45,14 @@
     "CHANGELOG.md"
   ],
   "devDependencies": {
+    "@eslint/js": "^9.0.0",
     "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
     "@vitest/coverage-v8": "^4.1.12",
+    "eslint": "^9.0.0",
     "fast-check": "^4.11.0",
     "typescript": "^5.7.0",
+    "typescript-eslint": "^8.0.0",
     "vitest": "^4.1.12"
   },
   "dependencies": {

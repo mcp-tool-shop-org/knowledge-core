@@ -47,7 +47,7 @@ task + overlay + corpus → query builder → BM25 + semantic → merge → meta
 npm install @roleos/knowledge-core
 ```
 
-**Requirements:** Node.js >= 18. Optional: [Ollama](https://ollama.com/) with `nomic-embed-text` for semantic search.
+**Requirements:** Node.js >= 20. Optional: [Ollama](https://ollama.com/) with `nomic-embed-text` for semantic search.
 
 ## Quick Start
 

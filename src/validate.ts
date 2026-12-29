@@ -21,6 +21,7 @@ const REJECTION_REASONS: RejectionReason[] = [
 const WARNING_CODES: RetrievalWarningCode[] = [
   "NO_HIGH_TRUST_MATCH", "ONLY_SHARED_CORPUS", "STALE_DOMINANT",
   "FORBIDDEN_SOURCE_HIT", "LOW_DIVERSITY", "CONFLICTING_EVIDENCE",
+  "SEMANTIC_FALLBACK",
 ];
 const FALLBACK_STATES: FallbackState[] = [
   "no_overlay", "no_strong_match", "stale_dominant",
@@ -35,6 +36,37 @@ export type ValidationResult = {
 
 export function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+export type StrictStringArrayResult =
+  | { valid: true; values: string[] }
+  | { valid: false; reason: string };
+
+/**
+ * Parse a JSON-encoded string array strictly for security-sensitive metadata
+ * (such as applicable_roles and excluded_roles). Rejects missing, malformed,
+ * non-array, non-string, or blank-string payloads so callers can fail closed.
+ */
+export function parseStrictStringArray(raw: string | null | undefined): StrictStringArrayResult {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return { valid: false, reason: "missing or empty JSON array" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { valid: false, reason: "invalid JSON syntax" };
+  }
+  if (!Array.isArray(parsed)) {
+    return { valid: false, reason: "expected a JSON array" };
+  }
+  for (let i = 0; i < parsed.length; i++) {
+    const item = parsed[i];
+    if (typeof item !== "string" || item.trim().length === 0) {
+      return { valid: false, reason: `element at index ${i} must be a non-empty string` };
+    }
+  }
+  return { valid: true, values: parsed as string[] };
 }
 
 /**

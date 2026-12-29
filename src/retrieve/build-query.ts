@@ -89,9 +89,19 @@ export function buildQuery(
   if (overlay) {
     // Forbidden sources become exclusion filters
     if (overlay.source_policy.forbidden_sources?.length) {
+      metadataFilters.push({
+        field: "source",
+        op: "not_in",
+        value: overlay.source_policy.forbidden_sources.map((r) => r.pattern),
+      });
       applied.push(`filter:forbidden(${overlay.source_policy.forbidden_sources.length} sources)`);
     }
     if (overlay.source_policy.allowed_sources?.length) {
+      metadataFilters.push({
+        field: "source",
+        op: "in",
+        value: overlay.source_policy.allowed_sources.map((r) => r.pattern),
+      });
       applied.push(`filter:allowed(${overlay.source_policy.allowed_sources.length} sources)`);
     }
   }

@@ -143,7 +143,8 @@ export type RetrievalWarningCode =
   | "STALE_DOMINANT"
   | "FORBIDDEN_SOURCE_HIT"
   | "LOW_DIVERSITY"
-  | "CONFLICTING_EVIDENCE";
+  | "CONFLICTING_EVIDENCE"
+  | "SEMANTIC_FALLBACK";
 
 export type RetrievalWarning = {
   code: RetrievalWarningCode;
@@ -159,6 +160,8 @@ export type RetrievalDiagnostics = {
   deduped_count: number;
   dropped_forbidden_count: number;
   dropped_stale_count: number;
+  semantic_degraded?: boolean;
+  semantic_fallback_reason?: string;
 };
 
 // ─── Role Overlay ────────────────────────────────────────────────

@@ -203,6 +203,25 @@ describe("Starlight handbook WCAG 2.2 AA contrast", () => {
   });
 });
 
+function parseSemverFloor(range: string): [number, number, number] {
+  const match = range.trim().match(/^(?:\^|~|>=)?(\d+)\.(\d+)\.(\d+)/);
+  if (!match) {
+    throw new Error(`Expected semver range, got "${range}"`);
+  }
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function meetsSemverFloor(actualRange: string | undefined, minVersion: string): boolean {
+  if (!actualRange) return false;
+  const actual = parseSemverFloor(actualRange);
+  const floor = parseSemverFloor(minVersion);
+  for (let i = 0; i < 3; i++) {
+    if (actual[i] > floor[i]) return true;
+    if (actual[i] < floor[i]) return false;
+  }
+  return true;
+}
+
 describe("site package dependencies and overrides", () => {
   const pkg = JSON.parse(
     readFileSync(join(ROOT, "site", "package.json"), "utf-8"),
@@ -211,35 +230,61 @@ describe("site package dependencies and overrides", () => {
     overrides: Record<string, string>;
   };
 
-  it("pins upgraded @mcptoolshop/site-theme and preserves astro/starlight", () => {
-    expect(pkg.dependencies["@mcptoolshop/site-theme"]).toBe("^2.4.1");
-    expect(pkg.dependencies["astro"]).toBe("^7.3.3");
-    expect(pkg.dependencies["@astrojs/starlight"]).toBe("^0.42.1");
+  it("enforces minimum semver floors for site-theme, astro, and starlight without breaking minor bumps", () => {
+    expect(meetsSemverFloor(pkg.dependencies["@mcptoolshop/site-theme"], "2.4.1")).toBe(true);
+    expect(meetsSemverFloor(pkg.dependencies["astro"], "7.3.3")).toBe(true);
+    expect(meetsSemverFloor(pkg.dependencies["@astrojs/starlight"], "0.42.1")).toBe(true);
+
+    // Verify floor helper allows higher minor/patch bumps and rejects downgrades
+    expect(meetsSemverFloor("^0.43.0", "0.42.1")).toBe(true);
+    expect(meetsSemverFloor("^7.4.14", "7.3.3")).toBe(true);
+    expect(meetsSemverFloor("^0.42.0", "0.42.1")).toBe(false);
+    expect(meetsSemverFloor("^2.3.9", "2.4.1")).toBe(false);
   });
 
-  it("includes targeted transitive security overrides", () => {
-    expect(pkg.overrides).toMatchObject({
-      "postcss-selector-parser": "^7.2.1",
-      "css-what": "^8.1.0",
-      domutils: "^4.1.2",
-      semver: "^7.8.6",
-    });
+  it("includes targeted transitive security overrides meeting minimum safe floors", () => {
+    expect(meetsSemverFloor(pkg.overrides["postcss-selector-parser"], "7.2.1")).toBe(true);
+    expect(meetsSemverFloor(pkg.overrides["css-what"], "8.1.0")).toBe(true);
+    expect(meetsSemverFloor(pkg.overrides["domutils"], "4.1.2")).toBe(true);
+    expect(meetsSemverFloor(pkg.overrides["semver"], "7.8.6")).toBe(true);
   });
 });
 
 describe("CI and Dependabot governance", () => {
-  it("keeps node-version matrix [20, 22] and runs site security audit on Node 22", () => {
+  it("hardens ci.yml with main push filter, permissions {}, timeouts, npm cache, lint, typecheck, and site build", () => {
     const ci = readFileSync(
       join(ROOT, ".github", "workflows", "ci.yml"),
       "utf-8",
     );
     expect(ci).toMatch(/node-version:\s*\[20,\s*22\]/);
+    expect(ci).toMatch(/push:\r?\n\s+branches:\s*\[main\]/);
+    expect(ci).toMatch(/^permissions:\s*\{\}/m);
+    expect(ci).toContain("timeout-minutes: 15");
+    expect(ci).toContain("persist-credentials: false");
+    expect(ci).toContain("cache: npm");
+    expect(ci).toContain("npm run lint");
+    expect(ci).toContain("npm run typecheck");
     expect(ci).toMatch(
       /- name: Security audit \(site\)\r?\n\s+if: matrix\.node-version == 22\r?\n\s+run: npm --prefix site audit --audit-level=moderate/,
     );
+    expect(ci).toMatch(/site:\r?\n\s+name: Build site/);
+    expect(ci).toContain("cache-dependency-path: site/package-lock.json");
   });
 
-  it("configures weekly grouped minor-and-patch Dependabot updates with limit 5", () => {
+  it("hardens pages.yml with permissions {}, timeouts, persist-credentials: false, and site npm cache", () => {
+    const pages = readFileSync(
+      join(ROOT, ".github", "workflows", "pages.yml"),
+      "utf-8",
+    );
+    expect(pages).toMatch(/^permissions:\s*\{\}/m);
+    expect(pages).toContain("timeout-minutes: 15");
+    expect(pages).toContain("timeout-minutes: 10");
+    expect(pages).toContain("persist-credentials: false");
+    expect(pages).toContain("cache: npm");
+    expect(pages).toContain("cache-dependency-path: site/package-lock.json");
+  });
+
+  it("configures weekly grouped Dependabot updates with limit 5 and coupled ecosystem groups", () => {
     const dependabot = readFileSync(
       join(ROOT, ".github", "dependabot.yml"),
       "utf-8",
@@ -262,5 +307,11 @@ describe("CI and Dependabot governance", () => {
       expect(entry).not.toContain("open-pull-requests-limit: 0");
       expect(entry).toMatch(/groups:\r?\n\s+minor-and-patch:\r?\n\s+update-types:\r?\n\s+- "minor"\r?\n\s+- "patch"/);
     });
+
+    // Coupled ecosystem groups covering major/minor/patch
+    expect(entries[1]).toMatch(/vitest:\r?\n\s+patterns:\r?\n\s+- "vitest"\r?\n\s+- "@vitest\/\*"/);
+    expect(entries[1]).toMatch(/eslint:\r?\n\s+patterns:\r?\n\s+- "eslint"\r?\n\s+- "@eslint\/\*"\r?\n\s+- "typescript-eslint"/);
+    expect(entries[2]).toMatch(/astro:\r?\n\s+patterns:\r?\n\s+- "astro"\r?\n\s+- "@astrojs\/\*"/);
+    expect(entries[2]).toMatch(/tailwindcss:\r?\n\s+patterns:\r?\n\s+- "tailwindcss"\r?\n\s+- "@tailwindcss\/\*"/);
   });
 });

@@ -9,7 +9,7 @@
 
 import type { RoleOverlay, RejectedCandidate } from "../types.js";
 import type { MergedCandidate } from "./merge-candidates.js";
-import { parseStringArray } from "../validate.js";
+import { parseStrictStringArray } from "../validate.js";
 
 export type FilteredCandidate = MergedCandidate & {
   metadata_score: number;
@@ -99,21 +99,36 @@ export function metadataFilter(
       }
     }
 
-    // ── Role Exclusion Check (unconditional, even without overlay) ──
-    if (effectiveRoleId) {
-      const excludedRoles = parseStringArray(candidate.excluded_roles);
-      if (excludedRoles.includes(effectiveRoleId)) {
-        rejected.push({
-          chunk_id: candidate.chunk_id,
-          reason: "role_mismatch",
-          notes: `Chunk explicitly excludes role: ${effectiveRoleId}`,
-        });
-        continue;
-      }
+    // ── Role Exclusion Check (unconditional, fail-closed on malformed JSON) ──
+    const excludedParsed = parseStrictStringArray(candidate.excluded_roles);
+    if (!excludedParsed.valid) {
+      rejected.push({
+        chunk_id: candidate.chunk_id,
+        reason: "role_mismatch",
+        notes: `Malformed excluded_roles metadata (${excludedParsed.reason})`,
+      });
+      continue;
+    }
+    if (effectiveRoleId && excludedParsed.values.includes(effectiveRoleId)) {
+      rejected.push({
+        chunk_id: candidate.chunk_id,
+        reason: "role_mismatch",
+        notes: `Chunk explicitly excludes role: ${effectiveRoleId}`,
+      });
+      continue;
     }
 
-    // ── Applicable Roles Check ──────────────────────────────────
-    const applicableRoles = parseStringArray(candidate.applicable_roles);
+    // ── Applicable Roles Check (fail-closed on malformed JSON) ──
+    const applicableParsed = parseStrictStringArray(candidate.applicable_roles);
+    if (!applicableParsed.valid) {
+      rejected.push({
+        chunk_id: candidate.chunk_id,
+        reason: "role_mismatch",
+        notes: `Malformed applicable_roles metadata (${applicableParsed.reason})`,
+      });
+      continue;
+    }
+    const applicableRoles = applicableParsed.values;
     if (overlay === null) {
       // no_overlay fallback: shared corpus only (or explicitly scoped to effectiveRoleId)
       if (applicableRoles.length > 0 && (!effectiveRoleId || !applicableRoles.includes(effectiveRoleId))) {
