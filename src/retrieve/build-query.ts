@@ -91,6 +91,9 @@ export function buildQuery(
     if (overlay.source_policy.forbidden_sources?.length) {
       applied.push(`filter:forbidden(${overlay.source_policy.forbidden_sources.length} sources)`);
     }
+    if (overlay.source_policy.allowed_sources?.length) {
+      applied.push(`filter:allowed(${overlay.source_policy.allowed_sources.length} sources)`);
+    }
   }
 
   return {

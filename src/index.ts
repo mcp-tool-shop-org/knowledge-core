@@ -47,7 +47,13 @@ export { validateOverlay, validateBundle, ENUMS } from "./validate.js";
 
 // ── Storage ─────────────────────────────────────────────────────────
 export { CorpusStore } from "./storage/corpus-store.js";
-export type { DocumentRecord, ChunkRecord, ChunkWithDocument } from "./storage/corpus-store.js";
+export type {
+  DocumentRecord,
+  ChunkRecord,
+  ChunkWithDocument,
+  NormalizedEmbeddingEntry,
+  EmbeddingBatchEntry,
+} from "./storage/corpus-store.js";
 
 // ── Ingestion ───────────────────────────────────────────────────────
 export { ingestFixtureCorpus, ingestCorpusData } from "./ingest/ingest.js";
@@ -58,7 +64,13 @@ export { retrieve } from "./retrieve/retrieve.js";
 export type { RetrieveOptions } from "./retrieve/retrieve.js";
 export { buildQuery } from "./retrieve/build-query.js";
 export { lexicalSearch } from "./retrieve/lexical-search.js";
-export { semanticSearch, embedCorpus, cosineSimilarity } from "./retrieve/semantic-search.js";
+export {
+  semanticSearch,
+  embedCorpus,
+  cosineSimilarity,
+  generateEmbedding,
+  generateEmbeddings,
+} from "./retrieve/semantic-search.js";
 export { mergeCandidates } from "./retrieve/merge-candidates.js";
 export { metadataFilter } from "./retrieve/metadata-filter.js";
 export { rerank } from "./retrieve/rerank.js";
