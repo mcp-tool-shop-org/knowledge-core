@@ -55,6 +55,9 @@ jobs:
       - name: Atlas check
         if: matrix.node-version == 22
         run: npx --yes @dogfood-lab/atlas@1.28.0 check
+      - name: Security audit (site)
+        if: matrix.node-version == 22
+        run: npm --prefix site audit --audit-level=moderate
       - run: npm ci
       - run: npm run check
       - run: npm run build
