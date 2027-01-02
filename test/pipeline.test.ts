@@ -1564,4 +1564,69 @@ describe("SQLite storage hardening, FTS5 recovery, and cache bounds", () => {
       localStore.close();
     }
   });
+
+  it("rolls back failed bulk ingest savepoint so valid chunks keep FTS5 entries and clear stale embeddings (6a14d2ad, 3a960824, 675d5ead)", () => {
+    const localStore = new CorpusStore(":memory:");
+    try {
+      // Seed 120 existing chunks with embeddings
+      const initialChunks = Array.from({ length: 120 }, (_, i) => ({
+        chunk_id: `sp-${i}`,
+        content: `Initial baseline text for item ${i}`,
+        content_type: "paragraph" as const,
+        tags: ["seed"],
+        applicable_roles: [] as string[],
+        excluded_roles: [] as string[],
+      }));
+      const baseCorpus = {
+        version: "1.0",
+        description: "Savepoint recovery corpus",
+        documents: [
+          {
+            document_id: "doc-sp",
+            source_id: "sp-src",
+            title: "Savepoint Doc",
+            document_type: "guide",
+            domain: "security",
+            trust_tier: "authoritative" as const,
+            updated_at: "2026-01-01T00:00:00Z",
+            chunks: initialChunks,
+          },
+        ],
+      };
+      const seeded = ingestCorpusData(localStore, baseCorpus);
+      expect(seeded.errors).toEqual([]);
+      for (let i = 0; i < 120; i++) {
+        localStore.insertEmbedding(`sp-${i}`, new Float32Array([1, i + 1, 0, 0]), "sp-model");
+      }
+
+      // Update all 120 chunks in one >=100 bulk batch, but poison chunk #105 with a NOT NULL violation
+      const poisoned = structuredClone(baseCorpus);
+      for (let i = 0; i < 120; i++) {
+        poisoned.documents[0].chunks[i].content = `Updated savepoint_recovery_token entry ${i}`;
+      }
+      (poisoned.documents[0].chunks[105] as unknown as { content: unknown }).content = null;
+
+      const res = ingestCorpusData(localStore, poisoned);
+      expect(res.errors).toHaveLength(1);
+      expect(res.errors[0]).toContain("sp-105");
+      expect(res.chunks_ingested).toBe(119);
+
+      // Every pre-failure and post-failure valid chunk MUST be lexically searchable via FTS5
+      const hits = localStore.searchFTS("savepoint_recovery_token", 200);
+      const hitIds = new Set(hits.map((r) => r.chunk_id));
+      expect(hitIds.size).toBe(119);
+      expect(hitIds.has("sp-0")).toBe(true);
+      expect(hitIds.has("sp-104")).toBe(true);
+      expect(hitIds.has("sp-106")).toBe(true);
+      expect(hitIds.has("sp-105")).toBe(false);
+
+      // Stale embeddings for all 119 modified chunks must be cleared; untouched sp-105 retains its embedding
+      expect(localStore.getEmbedding("sp-0")).toBeUndefined();
+      expect(localStore.getEmbedding("sp-104")).toBeUndefined();
+      expect(localStore.getEmbedding("sp-106")).toBeUndefined();
+      expect(localStore.getEmbedding("sp-105")).toBeDefined();
+    } finally {
+      localStore.close();
+    }
+  });
 });
