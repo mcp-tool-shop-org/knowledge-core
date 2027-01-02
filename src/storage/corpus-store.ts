@@ -76,7 +76,6 @@ const ENTRY_OVERHEAD_BYTES = 64;
 
 export class CorpusStore {
   private static readonly HYDRATE_BATCH_SIZE = 500;
-  private static readonly BULK_FTS_REBUILD_THRESHOLD = 100;
   private static readonly MAX_HYDRATE_STMT_CACHE = 16;
   private static readonly DEFAULT_BUSY_TIMEOUT_MS = 5000;
   private static readonly DEFAULT_MAX_EMBEDDING_CACHE_BYTES = 128 * 1024 * 1024;
@@ -353,9 +352,11 @@ export class CorpusStore {
    * Bulk-insert or update chunks efficiently:
    * - Batch-reads existing chunk state in 500-row IN (...) chunks to skip
    *   identical rows with zero FTS5 churn on idempotent re-ingest.
-   * - When the number of new/changed chunks meets BULK_FTS_REBUILD_THRESHOLD,
-   *   temporarily suspends per-row FTS5 triggers inside the transaction and
-   *   executes a single atomic FTS5 rebuild at the end.
+   * - Runs writes inside a SQLite SAVEPOINT while keeping native FTS5 triggers
+   *   active, so incremental batches update FTS5 in O(|toWrite|) instead of
+   *   rebuilding the entire corpus index (675d5ead), and any SQLite constraint
+   *   error atomically rolls back partial chunk writes, FTS5 updates, and
+   *   embedding deletions even inside an outer transaction (6a14d2ad, 3a960824).
    */
   insertChunksBulk(chunks: ChunkRecord[]): { written: number; skipped: number } {
     if (chunks.length === 0) return { written: 0, skipped: 0 };
@@ -411,15 +412,7 @@ export class CorpusStore {
 
       if (toWrite.length === 0) return;
 
-      const useBulkRebuild = toWrite.length >= CorpusStore.BULK_FTS_REBUILD_THRESHOLD;
-      if (useBulkRebuild) {
-        this.db.exec(`
-          DROP TRIGGER IF EXISTS chunks_ai;
-          DROP TRIGGER IF EXISTS chunks_ad;
-          DROP TRIGGER IF EXISTS chunks_au;
-        `);
-      }
-
+      this.db.exec("SAVEPOINT kc_insert_chunks_bulk");
       try {
         for (const chunk of toWrite) {
           this.stmtInsertChunk.run(chunk);
@@ -428,24 +421,10 @@ export class CorpusStore {
         for (const chunkId of changedEmbeddingIds) {
           this.stmtDeleteEmbedding.run(chunkId);
         }
-        if (useBulkRebuild) {
-          this.db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')");
-        }
-      } finally {
-        if (useBulkRebuild) {
-          this.db.exec(`
-            CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
-              INSERT INTO chunks_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
-            END;
-            CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-              INSERT INTO chunks_fts(chunks_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags);
-            END;
-            CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
-              INSERT INTO chunks_fts(chunks_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags);
-              INSERT INTO chunks_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
-            END;
-          `);
-        }
+        this.db.exec("RELEASE SAVEPOINT kc_insert_chunks_bulk");
+      } catch (err) {
+        this.db.exec("ROLLBACK TO SAVEPOINT kc_insert_chunks_bulk; RELEASE SAVEPOINT kc_insert_chunks_bulk");
+        throw err;
       }
     };
 
