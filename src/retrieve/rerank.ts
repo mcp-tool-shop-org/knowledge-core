@@ -100,7 +100,7 @@ export function rerank(
         }
       }
 
-      // Suppress phrases (negative)
+      // Suppress phrases (negative — allow net negative vocabScore so penalties reduce rank)
       for (const phrase of overlay.vocabulary.suppress_phrases ?? []) {
         if (contentLower.includes(phrase.toLowerCase())) {
           vocabScore -= 0.2;
@@ -108,7 +108,7 @@ export function rerank(
         }
       }
 
-      vocabScore = Math.max(0, Math.min(1, vocabScore));
+      vocabScore = Math.max(-1, Math.min(1, vocabScore));
     }
 
     // Weighted combination

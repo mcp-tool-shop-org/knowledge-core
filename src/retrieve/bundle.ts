@@ -224,7 +224,10 @@ function buildWarnings(selected: RetrievedChunk[], input: AssembleInput, provena
     warnings.push({ code: "NO_HIGH_TRUST_MATCH", message: "No authoritative or preferred sources in selected chunks" });
   }
 
-  if (selected.length > 0 && selected.every((c) => c.overlay_hits.length === 0)) {
+  const hasRoleSpecificHit = selected.some((c) =>
+    c.overlay_hits.some((h) => h.startsWith("boost:") && !h.startsWith("boost:trust-tier(")),
+  );
+  if (selected.length > 0 && !hasRoleSpecificHit) {
     warnings.push({ code: "ONLY_SHARED_CORPUS", message: "No role-specific overlay hits — all from shared corpus" });
   }
 

@@ -246,6 +246,7 @@ describe("site package dependencies and overrides", () => {
     expect(meetsSemverFloor(pkg.overrides["postcss-selector-parser"], "7.2.1")).toBe(true);
     expect(meetsSemverFloor(pkg.overrides["css-what"], "8.1.0")).toBe(true);
     expect(meetsSemverFloor(pkg.overrides["domutils"], "4.1.2")).toBe(true);
+    expect(meetsSemverFloor(pkg.overrides["js-yaml"], "4.3.3")).toBe(true);
     expect(meetsSemverFloor(pkg.overrides["semver"], "7.8.6")).toBe(true);
   });
 });
@@ -264,9 +265,9 @@ describe("CI and Dependabot governance", () => {
     expect(ci).toContain("cache: npm");
     expect(ci).toContain("npm run lint");
     expect(ci).toContain("npm run typecheck");
-    expect(ci).toMatch(
-      /- name: Security audit \(site\)\r?\n\s+if: matrix\.node-version == 22\r?\n\s+run: npm --prefix site audit --audit-level=moderate/,
-    );
+    expect(ci).toMatch(/^\s{2}audit:\r?\n\s+name: Security audit/m);
+    expect(ci).toContain("npm audit --audit-level=moderate");
+    expect(ci).toContain("npm --prefix site audit --audit-level=moderate");
     expect(ci).toMatch(/site:\r?\n\s+name: Build site/);
     expect(ci).toContain("cache-dependency-path: site/package-lock.json");
   });

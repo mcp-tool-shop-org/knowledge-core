@@ -8,6 +8,7 @@ import { ingestCorpusData, ingestFixtureCorpus } from "../src/ingest/ingest.js";
 import { retrieve } from "../src/retrieve/retrieve.js";
 import { buildQuery } from "../src/retrieve/build-query.js";
 import { metadataFilter, matchesPattern } from "../src/retrieve/metadata-filter.js";
+import { rerank } from "../src/retrieve/rerank.js";
 import { assembleBundle } from "../src/retrieve/bundle.js";
 import { validateBundle, validateOverlay, parseStrictStringArray } from "../src/validate.js";
 import type { RoleOverlay, RetrievalBundle } from "../src/types.js";
@@ -1331,6 +1332,234 @@ describe("SQLite storage hardening, FTS5 recovery, and cache bounds", () => {
         expect(res.size).toBe(size);
       }
       expect(localStore.getHydrateStmtCacheSize()).toBeLessThanOrEqual(16);
+    } finally {
+      localStore.close();
+    }
+  });
+
+  it("preserves negative suppress_phrases penalties and renormalizes lexicalOnly weights (70c9c6ca, 60e19758)", async () => {
+    const baseOverlay = structuredClone(overlays.get("security-reviewer")!);
+    baseOverlay.vocabulary.boost_phrases = [];
+    baseOverlay.vocabulary.preferred_terms = [];
+    baseOverlay.vocabulary.suppress_phrases = ["marketing hype", "buzzword"];
+
+    const mkCandidate = (chunk_id: string, content: string) => ({
+      chunk_id,
+      document_id: "d1",
+      source_id: "shared-docs",
+      title: "Shared Doc",
+      document_type: "guide",
+      domain: "general",
+      trust_tier: "general" as const,
+      updated_at: new Date().toISOString(),
+      content,
+      content_type: "paragraph" as const,
+      tags: "[]",
+      applicable_roles: "[]",
+      excluded_roles: "[]",
+      lexical_score: 0.8,
+      semantic_score: 0,
+      sources: ["lexical" as const],
+      metadata_score: 0.5,
+      overlay_hits: ["boost:trust-tier(general×1)"],
+    });
+
+    const { ranked } = rerank(
+      [
+        mkCandidate("suppressed", "Contains marketing hype and buzzword text."),
+        mkCandidate("clean", "Contains concrete technical details."),
+      ],
+      baseOverlay,
+      { semanticAvailable: false },
+    );
+
+    expect(ranked[0].chunk_id).toBe("clean");
+    expect(ranked[1].chunk_id).toBe("suppressed");
+    expect(ranked[1].rerank_score).toBeLessThan(0);
+    expect(ranked[1].final_score).toBeLessThan(ranked[0].final_score);
+    expect(ranked[1].reasons_selected).toContain("suppress-hit:marketing hype");
+
+    // Universal trust-tier boost alone must NOT suppress ONLY_SHARED_CORPUS warning
+    const sharedBundle = assembleBundle({
+      roleId: "security-reviewer",
+      query: buildQuery("details", baseOverlay),
+      taskText: "details",
+      ranked,
+      rejected: [],
+      overlay: baseOverlay,
+      forbiddenHits: 0,
+      staleCount: 0,
+      candidatePoolSize: 2,
+      dedupedCount: 0,
+      latencyMs: 1,
+    });
+    expect(sharedBundle.warnings.some((w) => w.code === "ONLY_SHARED_CORPUS")).toBe(true);
+  });
+
+  it("rejects malformed overlay suppress_phrases, negative weights, and invalid bounds, and sanitizes bad FTS5 queries (6d3614f7)", () => {
+    const valid = structuredClone(overlays.get("security-reviewer")!);
+    expect(validateOverlay(valid).valid).toBe(true);
+
+    const badSuppress = structuredClone(valid) as unknown as Record<string, any>;
+    badSuppress.vocabulary.suppress_phrases = ["ok", 42];
+    expect(validateOverlay(badSuppress).valid).toBe(false);
+
+    const negWeight = structuredClone(valid);
+    negWeight.retrieval_policy.lexical_weight = -0.5;
+    negWeight.retrieval_policy.semantic_weight = 1.1;
+    negWeight.retrieval_policy.metadata_weight = 0.2;
+    negWeight.retrieval_policy.rerank_weight = 0.2;
+    const negRes = validateOverlay(negWeight);
+    expect(negRes.valid).toBe(false);
+    expect(negRes.errors.some((e) => e.includes("non-negative"))).toBe(true);
+
+    const badBounds = structuredClone(valid) as unknown as Record<string, any>;
+    badBounds.retrieval_policy.max_selected_chunks = 0;
+    badBounds.retrieval_policy.max_chunks_per_source = 0;
+    badBounds.retrieval_policy.freshness_max_age_days = -10;
+    badBounds.retrieval_policy.require_source_diversity = "yes";
+    badBounds.source_policy.trust_tier_boosts = { general: -1 };
+    const boundsRes = validateOverlay(badBounds);
+    expect(boundsRes.valid).toBe(false);
+    expect(boundsRes.errors.length).toBeGreaterThanOrEqual(5);
+
+    // FTS fallback sanitizer recovers cleanly from invalid FTS5 syntax
+    const localStore = new CorpusStore(":memory:");
+    try {
+      localStore.insertDocument({
+        document_id: "d1",
+        source_id: "s1",
+        title: "Syntax Recovery",
+        document_type: "guide",
+        domain: "security",
+        trust_tier: "general",
+        updated_at: "2026-01-01T00:00:00Z",
+      });
+      localStore.insertChunk({
+        chunk_id: "c1",
+        document_id: "d1",
+        content: "authentication token validation guidance",
+        content_type: "paragraph",
+        tags: "[]",
+        applicable_roles: "[]",
+        excluded_roles: "[]",
+      });
+      const hits = localStore.searchFTS('authentication "unterminated OR (((', 5);
+      expect(hits.length).toBe(1);
+      expect(hits[0].chunk_id).toBe("c1");
+    } finally {
+      localStore.close();
+    }
+  });
+
+  it("reads consistent WAL snapshots in getNormalizedMatrix under concurrent writer inserts (6c178312)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kc-wal-matrix-"));
+    const dbPath = join(dir, "corpus.db");
+    const writer = new CorpusStore(dbPath);
+    const reader = new CorpusStore(dbPath);
+    try {
+      writer.insertDocument({
+        document_id: "d1",
+        source_id: "s1",
+        title: "WAL Doc",
+        document_type: "guide",
+        domain: "security",
+        trust_tier: "general",
+        updated_at: "2026-01-01T00:00:00Z",
+      });
+      for (let i = 0; i < 20; i++) {
+        writer.insertChunk({
+          chunk_id: `w-${i}`,
+          document_id: "d1",
+          content: `Chunk ${i}`,
+          content_type: "paragraph",
+          tags: "[]",
+          applicable_roles: "[]",
+          excluded_roles: "[]",
+        });
+        writer.insertEmbedding(`w-${i}`, new Float32Array([1, i + 1, 0, 0]), "wal-model");
+      }
+
+      // First read sees all 20
+      const m1 = reader.getNormalizedMatrix("wal-model");
+      expect(m1.count).toBe(20);
+      expect(m1.dimensions).toBe(4);
+      expect(m1.isZero.subarray(0, 20).every((v) => v === 0)).toBe(true);
+
+      // Write 15 more rows via writer while a fresh reader loads snapshot concurrently
+      for (let i = 20; i < 35; i++) {
+        writer.insertChunk({
+          chunk_id: `w-${i}`,
+          document_id: "d1",
+          content: `Chunk ${i}`,
+          content_type: "paragraph",
+          tags: "[]",
+          applicable_roles: "[]",
+          excluded_roles: "[]",
+        });
+        writer.insertEmbedding(`w-${i}`, new Float32Array([0, 1, i, 0]), "wal-model");
+      }
+      const reader2 = new CorpusStore(dbPath);
+      try {
+        const m2 = reader2.getNormalizedMatrix("wal-model");
+        expect(m2.count).toBe(35);
+        expect(m2.chunkIds.length).toBe(35);
+        expect(m2.data.length).toBeGreaterThanOrEqual(35 * 4);
+      } finally {
+        reader2.close();
+      }
+    } finally {
+      reader.close();
+      writer.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("bulk-ingests 250 chunks with single FTS rebuild and skips unchanged rows on idempotent re-ingest (3ce25307)", () => {
+    const localStore = new CorpusStore(":memory:");
+    try {
+      const chunks = Array.from({ length: 250 }, (_, i) => ({
+        chunk_id: `bulk-${i}`,
+        content: `Bulk ingestion benchmark entry number ${i} about authentication resilience`,
+        content_type: "paragraph" as const,
+        tags: ["bulk"],
+        applicable_roles: [] as string[],
+        excluded_roles: [] as string[],
+      }));
+      const corpus = {
+        version: "1.0",
+        description: "Bulk test corpus",
+        documents: [
+          {
+            document_id: "doc-bulk",
+            source_id: "bulk-src",
+            title: "Bulk Doc",
+            document_type: "guide",
+            domain: "security",
+            trust_tier: "authoritative" as const,
+            updated_at: "2026-01-01T00:00:00Z",
+            chunks,
+          },
+        ],
+      };
+
+      const first = ingestCorpusData(localStore, corpus);
+      expect(first.errors).toEqual([]);
+      expect(first.chunks_ingested).toBe(250);
+      expect(localStore.searchFTS("resilience", 10).length).toBe(10);
+
+      // Attach embedding and verify idempotent re-ingest skips writes and preserves embedding
+      localStore.insertEmbedding("bulk-0", new Float32Array([1, 0, 0, 0]), "bulk-model");
+      const second = ingestCorpusData(localStore, corpus);
+      expect(second.errors).toEqual([]);
+      expect(localStore.getEmbedding("bulk-0")).toBeDefined();
+
+      // Mutating one chunk invalidates its embedding and keeps triggers active for incremental inserts
+      const mutated = structuredClone(corpus);
+      mutated.documents[0].chunks[0].content = "Updated content for chunk zero with quantum keyword";
+      ingestCorpusData(localStore, mutated);
+      expect(localStore.getEmbedding("bulk-0")).toBeUndefined();
+      expect(localStore.searchFTS("quantum", 5).map((r) => r.chunk_id)).toContain("bulk-0");
     } finally {
       localStore.close();
     }
