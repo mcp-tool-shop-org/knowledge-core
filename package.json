@@ -40,6 +40,7 @@
   },
   "files": [
     "dist",
+    "knowledge/roles",
     "LICENSE",
     "README.md",
     "CHANGELOG.md"

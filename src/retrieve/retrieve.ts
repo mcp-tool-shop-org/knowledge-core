@@ -125,9 +125,9 @@ export async function retrieve(options: RetrieveOptions): Promise<RetrievalBundl
   // 4. Metadata filter (overlay governance + unconditional role boundary enforcement)
   const filterResult = metadataFilter(merged, overlay, trimmedRoleId);
 
-  // 5. Rerank (renormalize weights when semantic lane degraded)
+  // 5. Rerank (renormalize weights when semantic lane is disabled or degraded)
   const { ranked } = rerank(filterResult.passed, overlay, {
-    semanticAvailable: !semanticDegraded,
+    semanticAvailable: !options.lexicalOnly && !semanticDegraded,
   });
 
   // 6. Assemble bundle

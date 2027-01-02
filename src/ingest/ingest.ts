@@ -111,6 +111,16 @@ export function ingestCorpusData(store: CorpusStore, corpus: FixtureCorpus): Ing
     };
   }
 
+  const pendingChunks: Array<{
+    chunk_id: string;
+    document_id: string;
+    content: string;
+    content_type: ContentType;
+    tags: string;
+    applicable_roles: string;
+    excluded_roles: string;
+  }> = [];
+
   store.transaction(() => {
     for (const doc of corpus.documents) {
       if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
@@ -159,23 +169,35 @@ export function ingestCorpusData(store: CorpusStore, corpus: FixtureCorpus): Ing
             continue;
           }
 
-          try {
-            store.insertChunk({
-              chunk_id: chunk.chunk_id,
-              document_id: doc.document_id,
-              content: chunk.content,
-              content_type: chunk.content_type,
-              tags: JSON.stringify(tagsCheck.values),
-              applicable_roles: JSON.stringify(applicableCheck.values),
-              excluded_roles: JSON.stringify(excludedCheck.values),
-            });
-            chunksIngested++;
-          } catch (e) {
-            errors.push(`Chunk ${chunk.chunk_id}: ${(e as Error).message}`);
-          }
+          pendingChunks.push({
+            chunk_id: chunk.chunk_id,
+            document_id: doc.document_id,
+            content: chunk.content,
+            content_type: chunk.content_type,
+            tags: JSON.stringify(tagsCheck.values),
+            applicable_roles: JSON.stringify(applicableCheck.values),
+            excluded_roles: JSON.stringify(excludedCheck.values),
+          });
         }
       } catch (e) {
         errors.push(`Document ${doc.document_id}: ${(e as Error).message}`);
+      }
+    }
+
+    if (pendingChunks.length > 0) {
+      try {
+        store.insertChunksBulk(pendingChunks);
+        chunksIngested += pendingChunks.length;
+      } catch {
+        // Fall back per-chunk so invalid rows (e.g. CHECK constraint violations) are reported individually
+        for (const record of pendingChunks) {
+          try {
+            store.insertChunk(record);
+            chunksIngested++;
+          } catch (e) {
+            errors.push(`Chunk ${record.chunk_id}: ${(e as Error).message}`);
+          }
+        }
       }
     }
   });

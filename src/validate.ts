@@ -203,6 +203,9 @@ export function validateOverlay(data: unknown): ValidationResult {
   } else {
     checkStringArray(errors, vocab, "preferred_terms", "vocabulary");
     checkStringArray(errors, vocab, "boost_phrases", "vocabulary");
+    if (ownProp(vocab, "suppress_phrases") !== undefined) {
+      checkStringArray(errors, vocab, "suppress_phrases", "vocabulary");
+    }
     const synonyms = ownProp(vocab, "synonyms");
     if (synonyms !== undefined) {
       if (!isPlainObject(synonyms)) {
@@ -225,6 +228,20 @@ export function validateOverlay(data: unknown): ValidationResult {
     checkSourceRules(errors, sourcePolicy, "preferred_sources", true);
     checkSourceRules(errors, sourcePolicy, "allowed_sources", false);
     checkSourceRules(errors, sourcePolicy, "forbidden_sources", false);
+    for (const boostMapField of ["trust_tier_boosts", "document_type_boosts", "domain_boosts"] as const) {
+      const mapVal = ownProp(sourcePolicy, boostMapField);
+      if (mapVal !== undefined) {
+        if (!isPlainObject(mapVal)) {
+          err(errors, `source_policy.${boostMapField} must be an object`);
+        } else {
+          for (const [k, v] of Object.entries(mapVal)) {
+            if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+              err(errors, `source_policy.${boostMapField}.${k} must be a finite positive number`);
+            }
+          }
+        }
+      }
+    }
   }
 
   // retrieval_policy
@@ -233,6 +250,10 @@ export function validateOverlay(data: unknown): ValidationResult {
     err(errors, "overlay.retrieval_policy must be an object");
   } else {
     checkNumber(errors, rp, "max_selected_chunks", "retrieval_policy");
+    const maxSel = ownProp(rp, "max_selected_chunks");
+    if (typeof maxSel === "number" && Number.isFinite(maxSel) && maxSel < 1) {
+      err(errors, "retrieval_policy.max_selected_chunks must be >= 1");
+    }
     checkNumber(errors, rp, "lexical_weight", "retrieval_policy");
     checkNumber(errors, rp, "semantic_weight", "retrieval_policy");
     checkNumber(errors, rp, "metadata_weight", "retrieval_policy");
@@ -240,13 +261,33 @@ export function validateOverlay(data: unknown): ValidationResult {
     checkUnitInterval(errors, rp, "stale_penalty", "retrieval_policy");
     checkUnitInterval(errors, rp, "role_mismatch_penalty", "retrieval_policy");
 
-    // Weights must sum to ~1.0 (±0.01 tolerance)
-    const weights = [
-      ownProp(rp, "lexical_weight"),
-      ownProp(rp, "semantic_weight"),
-      ownProp(rp, "metadata_weight"),
-      ownProp(rp, "rerank_weight"),
-    ];
+    const maxPerSource = ownProp(rp, "max_chunks_per_source");
+    if (maxPerSource !== undefined && (typeof maxPerSource !== "number" || !Number.isFinite(maxPerSource) || maxPerSource < 1)) {
+      err(errors, "retrieval_policy.max_chunks_per_source must be a number >= 1");
+    }
+    const maxAge = ownProp(rp, "freshness_max_age_days");
+    if (maxAge !== undefined && (typeof maxAge !== "number" || !Number.isFinite(maxAge) || maxAge <= 0)) {
+      err(errors, "retrieval_policy.freshness_max_age_days must be a positive number");
+    }
+    const reqDiv = ownProp(rp, "require_source_diversity");
+    if (reqDiv !== undefined && typeof reqDiv !== "boolean") {
+      err(errors, "retrieval_policy.require_source_diversity must be a boolean");
+    }
+
+    // Weights must be non-negative and sum to ~1.0 (±0.01 tolerance)
+    const weightFields = [
+      "lexical_weight",
+      "semantic_weight",
+      "metadata_weight",
+      "rerank_weight",
+    ] as const;
+    const weights = weightFields.map((f) => ownProp(rp, f));
+    for (let i = 0; i < weightFields.length; i++) {
+      const wVal = weights[i];
+      if (typeof wVal === "number" && Number.isFinite(wVal) && wVal < 0) {
+        err(errors, `retrieval_policy.${weightFields[i]} must be non-negative`);
+      }
+    }
     if (weights.every((w): w is number => typeof w === "number" && Number.isFinite(w))) {
       const sum = weights.reduce((a, b) => a + b, 0);
       if (Math.abs(sum - 1.0) > 0.01) {

@@ -575,8 +575,8 @@ describe("vector validation, degradation surfacing, weight renormalization, and 
       expect(lexicalBundle.diagnostics.semantic_degraded).toBeUndefined();
       expect(lexicalBundle.warnings.some((w) => w.code === "SEMANTIC_FALLBACK")).toBe(false);
 
-      // Renormalized scores on degraded bundle are higher than un-renormalized lexicalOnly scores
-      expect(degradedBundle.selected[0].scores.final).toBeGreaterThan(lexicalBundle.selected[0].scores.final);
+      // Both lexicalOnly and degraded semantic search renormalize weights consistently (70c9c6ca)
+      expect(degradedBundle.selected[0].scores.final).toBeCloseTo(lexicalBundle.selected[0].scores.final, 6);
 
       // Strict policy throws on failure
       resetSemanticSearchState();
