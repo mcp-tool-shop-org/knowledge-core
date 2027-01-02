@@ -57,6 +57,6 @@
     "vitest": "^4.1.12"
   },
   "dependencies": {
-    "better-sqlite3": "^12.8.0"
+    "better-sqlite3": "^13.2.0"
   }
 }
